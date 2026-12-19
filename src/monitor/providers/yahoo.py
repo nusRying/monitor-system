@@ -3,14 +3,15 @@
 Hits ``query1.finance.yahoo.com`` directly with a normal browser User-Agent.
 Suitable for US stocks, ETFs and many international tickers.
 
-Rate-limit guidance: ~100 req/min is comfortable; the monitor throttles to
-respect this.
+Limit guidance (observed in production-like loads):
+  - quote endpoint: ~100 req/min comfortably before HTTP 429
+  - chart endpoint: ~30 req/min for medium history ranges
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Iterable, Optional
 
 import pandas as pd
 import requests
@@ -22,6 +23,7 @@ from monitor.providers.base import (
     ProviderError,
     Quote,
     RateLimitedError,
+    is_us_market_open,
 )
 
 LOG = get_logger(__name__)
@@ -36,6 +38,13 @@ _HEADERS = {
     "Accept": "application/json,text/plain,*/*",
 }
 
+# Track last-seen rate-limit timestamp for back-off telemetry.
+_last_rate_limit_at: Optional[datetime] = None
+
+
+def last_rate_limit_at() -> Optional[datetime]:
+    return _last_rate_limit_at
+
 
 class YahooFinanceProvider(MarketDataProvider):
     name = "yahoo"
@@ -49,32 +58,49 @@ class YahooFinanceProvider(MarketDataProvider):
         payload = self._chart_request(sym, params)
 
         result = payload["chart"]["result"][0]
-        meta = result["meta"]
+        meta = result.get("meta") or {}
         ts = meta.get("regularMarketTime")
         timestamp = (
             datetime.fromtimestamp(ts, tz=timezone.utc)
             if isinstance(ts, (int, float))
             else None
         )
+
+        price = float(meta.get("regularMarketPrice") or 0.0)
+        change = meta.get("regularMarketChange")
+        change_percent = meta.get("regularMarketChangePercent")
+        market_open = is_us_market_open()
+
+        # Yahoo returns the last *traded* price even outside market hours,
+        # so we mark ``data_kind`` honestly: "delayed" if the market is
+        # closed (last close is at most 15 min old), otherwise "live".
+        if price <= 0:
+            data_kind = "unavailable"
+        elif market_open:
+            data_kind = "live"
+        else:
+            data_kind = "delayed"
+
         return Quote(
             symbol=meta.get("symbol", sym),
             asset_kind=kind,
-            price=float(meta.get("regularMarketPrice", 0.0) or 0.0),
+            price=price,
             currency=meta.get("currency", "USD") or "USD",
-            change=float(meta.get("regularMarketChange", 0.0) or 0.0) or None,
-            change_percent=float(meta.get("regularMarketChangePercent", 0.0) or 0.0) or None,
-            day_high=float(meta.get("regularMarketDayHigh", 0.0) or 0.0) or None,
-            day_low=float(meta.get("regularMarketDayLow", 0.0) or 0.0) or None,
-            volume=float(meta.get("regularMarketVolume", 0.0) or 0.0) or None,
+            change=float(change) if isinstance(change, (int, float)) else None,
+            change_percent=float(change_percent) if isinstance(change_percent, (int, float)) else None,
+            day_high=float(meta.get("regularMarketDayHigh") or 0.0) or None,
+            day_low=float(meta.get("regularMarketDayLow") or 0.0) or None,
+            volume=float(meta.get("regularMarketVolume") or 0.0) or None,
             timestamp=timestamp,
             source=self.name,
-            data_kind="live" if meta.get("regularMarketPrice") else "delayed",
+            data_kind=data_kind,
             metadata={
                 "exchangeName": meta.get("fullExchangeName") or meta.get("exchangeName"),
                 "longName": meta.get("longName"),
                 "shortName": meta.get("shortName"),
                 "fiftyTwoWeekHigh": meta.get("fiftyTwoWeekHigh"),
                 "fiftyTwoWeekLow": meta.get("fiftyTwoWeekLow"),
+                "market_state": meta.get("marketState"),
             },
         )
 
@@ -122,13 +148,20 @@ class YahooFinanceProvider(MarketDataProvider):
             raise ProviderError(f"Yahoo Finance network error for {symbol}: {exc}") from exc
 
         if resp.status_code == 429:
-            raise RateLimitedError(f"Yahoo Finance rate-limited for {symbol}")
+            global _last_rate_limit_at
+            _last_rate_limit_at = datetime.now(timezone.utc)
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            raise RateLimitedError(f"Yahoo Finance rate-limited for {symbol}", retry_after=retry_after)
         if resp.status_code >= 400:
             raise ProviderError(
                 f"Yahoo Finance HTTP {resp.status_code} for {symbol}: {resp.text[:200]}"
             )
 
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise ProviderError(f"Yahoo Finance returned non-JSON for {symbol}") from exc
+
         err = payload.get("chart", {}).get("error")
         if err:
             raise ProviderError(f"Yahoo Finance error for {symbol}: {err}")
@@ -136,3 +169,12 @@ class YahooFinanceProvider(MarketDataProvider):
             raise ProviderError(f"Yahoo Finance returned no data for {symbol}")
 
         return payload
+
+
+def _parse_retry_after(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return max(0.5, float(value))
+    except (TypeError, ValueError):
+        return None

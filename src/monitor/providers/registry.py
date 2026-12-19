@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Type
+from typing import Dict, List, Type
 
 from monitor.core.config import get_settings
 from monitor.core.types import AssetKind
@@ -23,21 +23,27 @@ class ProviderRegistry:
     def __init__(self) -> None:
         self._instances: Dict[str, MarketDataProvider] = {}
 
-    def for_kind(self, kind: AssetKind) -> MarketDataProvider:
+    def for_kind(self, kind: AssetKind, name: Optional[str] = None) -> MarketDataProvider:
+        """Return a provider for ``kind``.
+
+        ``name`` overrides the configured default; the caller's preferred
+        provider from :class:`monitor.storage.models.WatchlistItem` flows
+        through here.
+        """
         settings = get_settings()
-        name = (
+        resolved = name or (
             settings.monitor_crypto_provider
             if kind == AssetKind.CRYPTO
             else settings.monitor_stock_provider
         )
-        key = f"{kind.value}:{name}"
+        key = f"{kind.value}:{resolved}"
         if key in self._instances:
             return self._instances[key]
 
-        cls = _REGISTRY.get(name)
+        cls = _REGISTRY.get(resolved)
         if cls is None:
             raise ProviderError(
-                f"Unknown provider '{name}'. Registered: {sorted(_REGISTRY)}"
+                f"Unknown provider '{resolved}'. Registered: {sorted(_REGISTRY)}"
             )
         provider = cls()
         self._instances[key] = provider

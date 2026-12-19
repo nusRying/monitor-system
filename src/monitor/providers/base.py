@@ -1,15 +1,23 @@
 """Market data provider abstraction.
 
-A provider returns canonical :class:`Quote` and :class:`HistoricalBar` records
+A provider returns canonical :class:`Quote` and historical-bar records
 without leaking provider-specific shapes to the rest of the app.
+
+Every concrete provider should:
+  - implement :meth:`get_quote` / :meth:`get_history`;
+  - mark :attr:`Quote.data_kind` honestly (``live``, ``delayed``,
+    ``historical``, ``last_known_good``, ``unavailable``);
+  - raise :class:`ProviderError` for transport or schema failures;
+  - raise :class:`RateLimitedError` when the upstream signals throttling.
 """
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Iterable, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Iterable, List, Optional
 
 import pandas as pd
 
@@ -18,11 +26,7 @@ from monitor.core.types import AssetKind
 
 @dataclass(frozen=True)
 class Quote:
-    """Canonical latest-quote record returned by every provider.
-
-    ``data_kind`` describes the freshness / nature of the price so callers
-    can flag demo / delayed / stale values honestly.
-    """
+    """Canonical latest-quote record returned by every provider."""
 
     symbol: str
     asset_kind: AssetKind
@@ -36,8 +40,24 @@ class Quote:
     market_cap: Optional[float] = None
     timestamp: Optional[datetime] = None
     source: str = ""
-    data_kind: str = "live"  # live | delayed | historical | demo
+    data_kind: str = "live"  # live | delayed | last_known_good | historical | unavailable | demo
     metadata: dict = field(default_factory=dict)
+
+    def is_valid_price(self) -> bool:
+        """A quote is *usable* when the price is finite and non-zero."""
+        if self.price is None:
+            return False
+        try:
+            p = float(self.price)
+        except (TypeError, ValueError):
+            return False
+        if math.isnan(p) or math.isinf(p):
+            return False
+        if p <= 0:
+            return False
+        if self.currency and len(self.currency) > 8:
+            return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -55,7 +75,15 @@ class ProviderError(RuntimeError):
 
 
 class RateLimitedError(ProviderError):
-    """Raised when the provider responds with a rate-limit signal."""
+    """Raised when the provider responds with a rate-limit signal.
+
+    The engine backs off the affected provider without blocking other
+    symbols. ``retry_after`` is an optional hint (seconds).
+    """
+
+    def __init__(self, message: str, retry_after: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class MarketDataProvider(ABC):
@@ -88,8 +116,9 @@ class MarketDataProvider(ABC):
         return symbol.upper().strip()
 
 
-def filter_supported(provider: MarketDataProvider, kind: AssetKind) -> bool:
-    return kind in list(provider.supported_kinds())
+# ---------------------------------------------------------------------------
+# Helpers shared across providers
+# ---------------------------------------------------------------------------
 
 
 def quote_to_dict(q: Quote) -> dict:
@@ -107,7 +136,17 @@ def quote_to_dict(q: Quote) -> dict:
         "timestamp": q.timestamp.isoformat() if q.timestamp else None,
         "source": q.source,
         "data_kind": q.data_kind,
+        "metadata": {k: v for k, v in (q.metadata or {}).items() if _safe_metadata(v)},
     }
+
+
+def _safe_metadata(value: Any) -> bool:
+    """Filter out metadata keys whose values would be unsafe to expose."""
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return True
+    if isinstance(value, (list, tuple)) and all(isinstance(x, (str, int, float, bool)) for x in value):
+        return True
+    return False
 
 
 def history_to_records(df: pd.DataFrame) -> List[dict]:
@@ -126,3 +165,52 @@ def history_to_records(df: pd.DataFrame) -> List[dict]:
             }
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Freshness + market-open helpers
+# ---------------------------------------------------------------------------
+
+
+# Per-kind max staleness window in seconds. Anything older than this is
+# treated as stale by the dashboard.
+FRESHNESS_WINDOWS: dict = {
+    AssetKind.STOCK: 15 * 60,        # 15 min - aligns with most US-market
+                                    # delayed quote policies; live is ~real-time.
+    AssetKind.ETF: 15 * 60,
+    AssetKind.CRYPTO: 10 * 60,       # crypto trades 24/7
+}
+
+
+def freshness_window(kind: AssetKind) -> int:
+    return FRESHNESS_WINDOWS.get(kind, 30 * 60)
+
+
+def is_quote_fresh(quote: Quote, *, now: Optional[datetime] = None) -> bool:
+    """Decide whether ``quote`` should be flagged as fresh on the dashboard."""
+    if not quote.is_valid_price():
+        return False
+    if quote.timestamp is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    ts = quote.timestamp
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    age = (now - ts).total_seconds()
+    return 0 <= age <= freshness_window(quote.asset_kind)
+
+
+def is_us_market_open(now: Optional[datetime] = None) -> bool:
+    """Approximate US equity market hours: Mon-Fri 09:30-16:00 ET."""
+    now = now or datetime.now(timezone.utc)
+    # Convert UTC -> ET (UTC-5 EST / UTC-4 EDT); we use UTC-5 for simplicity
+    # since exact DST handling would need a tz library we haven't shipped.
+    et_hour = (now.hour - 5) % 24
+    weekday = now.weekday()
+    if weekday >= 5:
+        return False
+    if et_hour < 9 or et_hour >= 16:
+        return False
+    if et_hour == 9 and now.minute < 30:
+        return False
+    return True

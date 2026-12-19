@@ -1,13 +1,22 @@
 """CoinGecko public REST provider for cryptocurrencies (no API key required).
 
-Symbols are addressed with the ``COIN:coingecko_id`` convention
-(e.g. ``COIN:bitcoin``). The plain id (``bitcoin``) is also accepted.
+Symbols can be addressed three ways:
+  1. ``COIN:bitcoin`` (canonical form used throughout this app)
+  2. ``bitcoin`` (raw CoinGecko id)
+  3. ``BTC`` (a popular ticker; resolved via :mod:`crypto_map`)
+
+Historical OHLC data is sourced from ``/coins/{id}/ohlc`` (true OHLC
+candles). The legacy ``/market_chart`` endpoint is only used for fine-
+grained intraday series because ``ohlc`` is limited to four granularities
+(1/7/14/30 days). When neither endpoint returns clean OHLC, the returned
+DataFrame is *not* labelled as live - the calling code should treat its
+``data_kind`` as ``historical``.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Iterable, Optional
 
 import pandas as pd
 import requests
@@ -20,12 +29,13 @@ from monitor.providers.base import (
     Quote,
     RateLimitedError,
 )
+from monitor.providers.crypto_map import resolve_coingecko_id
 
 LOG = get_logger(__name__)
 
 _BASE = "https://api.coingecko.com/api/v3"
 _HEADERS = {
-    "User-Agent": "MonitorSystem/0.1 (+https://github.com/nusRying/monitor-system)",
+    "User-Agent": "MonitorSystem/0.2 (+https://github.com/nusRying/monitor-system)",
     "Accept": "application/json",
 }
 
@@ -36,12 +46,11 @@ class CoinGeckoProvider(MarketDataProvider):
     def supported_kinds(self) -> Iterable[AssetKind]:
         return (AssetKind.CRYPTO,)
 
-    @staticmethod
-    def parse_symbol(symbol: str) -> str:
-        s = symbol.strip()
-        if s.upper().startswith("COIN:"):
-            return s.split(":", 1)[1].lower()
-        return s.lower()
+    def parse_symbol(self, symbol: str) -> str:
+        cid = resolve_coingecko_id(symbol)
+        if not cid:
+            raise ProviderError(f"unable to resolve crypto symbol '{symbol}' to a CoinGecko id")
+        return cid
 
     def get_quote(self, symbol: str, kind: AssetKind) -> Quote:
         coin_id = self.parse_symbol(symbol)
@@ -54,17 +63,7 @@ class CoinGeckoProvider(MarketDataProvider):
             "include_market_cap": "true",
             "include_last_updated_at": "true",
         }
-        try:
-            resp = requests.get(url, params=params, headers=_HEADERS, timeout=15)
-        except requests.RequestException as exc:
-            raise ProviderError(f"CoinGecko network error for {coin_id}: {exc}") from exc
-
-        if resp.status_code == 429:
-            raise RateLimitedError(f"CoinGecko rate-limited for {coin_id}")
-        if resp.status_code >= 400:
-            raise ProviderError(
-                f"CoinGecko HTTP {resp.status_code} for {coin_id}: {resp.text[:200]}"
-            )
+        resp = self._request(url, params=params, coin_id=coin_id)
 
         data = resp.json()
         if coin_id not in data:
@@ -116,25 +115,36 @@ class CoinGeckoProvider(MarketDataProvider):
         interval: str = "1d",
     ) -> pd.DataFrame:
         coin_id = self.parse_symbol(symbol)
-        days = _range_to_days(range_)
-        url = f"{_BASE}/coins/{coin_id}/market_chart"
-        params = {"vs_currency": "usd", "days": days}
-        try:
-            resp = requests.get(url, params=params, headers=_HEADERS, timeout=20)
-        except requests.RequestException as exc:
-            raise ProviderError(f"CoinGecko history error for {coin_id}: {exc}") from exc
 
-        if resp.status_code == 429:
-            # The free-tier market_chart endpoint is heavily rate-limited.
-            # Surface a clear hint so callers (engine / tests) can decide.
-            raise RateLimitedError(
-                f"CoinGecko rate-limited for {coin_id} (market_chart). Free-tier "
-                f"limit is aggressive; consider Alpha Vantage / Yahoo for longer ranges."
-            )
-        if resp.status_code >= 400:
-            raise ProviderError(
-                f"CoinGecko HTTP {resp.status_code} for {coin_id}: {resp.text[:200]}"
-            )
+        # Prefer the real OHLC endpoint for daily/weekly candles; fall back to
+        # market_chart for sub-daily data which CoinGecko only delivers via
+        # the legacy endpoint.
+        if interval == "1d":
+            days = _range_to_days(range_)
+            url = f"{_BASE}/coins/{coin_id}/ohlc"
+            params = {"vs_currency": "usd", "days": days}
+            try:
+                resp = self._request(url, params=params, coin_id=coin_id, allow_404=True)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if payload:
+                        rows = pd.DataFrame(payload, columns=["timestamp_ms", "open", "high", "low", "close"])
+                        rows["timestamp"] = pd.to_datetime(rows["timestamp_ms"], unit="ms", utc=True).dt.tz_convert(None)
+                        rows["volume"] = 0.0
+                        rows = rows.set_index("timestamp")
+                        return rows[["open", "high", "low", "close", "volume"]].astype(float)
+            except RateLimitedError:
+                raise
+            except ProviderError:
+                # Fall through to market_chart below.
+                pass
+
+        url = f"{_BASE}/coins/{coin_id}/market_chart"
+        params = {"vs_currency": "usd", "days": _range_to_days(range_)}
+        try:
+            resp = self._request(url, params=params, coin_id=coin_id)
+        except RateLimitedError:
+            raise
 
         data = resp.json()
         prices = data.get("prices") or []
@@ -158,6 +168,35 @@ class CoinGeckoProvider(MarketDataProvider):
         )
         return df[["open", "high", "low", "close", "volume"]].astype(float)
 
+    # ------------------------------------------------------------------
+
+    def _request(
+        self,
+        url: str,
+        *,
+        params: dict,
+        coin_id: str,
+        allow_404: bool = False,
+        timeout: float = 20.0,
+    ) -> requests.Response:
+        try:
+            resp = requests.get(url, params=params, headers=_HEADERS, timeout=timeout)
+        except requests.RequestException as exc:
+            raise ProviderError(f"CoinGecko network error for {coin_id}: {exc}") from exc
+
+        if resp.status_code == 429:
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            raise RateLimitedError(
+                f"CoinGecko rate-limited for {coin_id}", retry_after=retry_after
+            )
+        if resp.status_code == 404 and allow_404:
+            return resp
+        if resp.status_code >= 400:
+            raise ProviderError(
+                f"CoinGecko HTTP {resp.status_code} for {coin_id}: {resp.text[:200]}"
+            )
+        return resp
+
 
 _RANGE_DAYS = {
     "1d": 1,
@@ -170,4 +209,16 @@ _RANGE_DAYS = {
 
 
 def _range_to_days(range_: str) -> int:
-    return _RANGE_DAYS.get(range_, 30)
+    try:
+        return _RANGE_DAYS[range_]
+    except KeyError:
+        return 30
+
+
+def _parse_retry_after(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return max(0.5, float(value))
+    except (TypeError, ValueError):
+        return None

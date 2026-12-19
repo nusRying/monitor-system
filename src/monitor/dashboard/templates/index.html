@@ -9,7 +9,12 @@
 <body>
   <header>
     <h1>Monitor System</h1>
-    <p class="muted">US stocks, ETFs and cryptocurrencies. Live data from public providers.</p>
+    <p class="muted">US stocks, ETFs and cryptocurrencies. Live data from public providers, polled by the standalone worker.</p>
+    <div id="auth-banner" class="banner">
+      <input id="api-token" type="password" placeholder="Bearer token (if configured)" />
+      <button id="auth-save">Save token</button>
+      <span id="auth-status" class="muted"></span>
+    </div>
   </header>
 
   <nav class="tabs" id="tabs">
@@ -17,7 +22,9 @@
     <button data-tab="quotes">Live Quotes</button>
     <button data-tab="alerts">Alerts</button>
     <button data-tab="portfolio">Portfolio</button>
+    <button data-tab="history">Chart</button>
     <button data-tab="status">Status</button>
+    <button data-tab="notifications">Outbox</button>
   </nav>
 
   <main>
@@ -31,11 +38,12 @@
           <option value="etf">etf</option>
           <option value="crypto">crypto</option>
         </select>
-        <input name="display_name" placeholder="optional display name" />
+        <input name="display_name" placeholder="optional display name" maxlength="128" />
+        <input name="quote_currency" placeholder="USD" value="USD" maxlength="8" />
         <button type="submit">Add</button>
       </form>
       <table id="watchlist-table">
-        <thead><tr><th>Symbol</th><th>Kind</th><th>Name</th><th>Note</th><th></th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Kind</th><th>Name</th><th>Note</th><th>Currency</th><th>Provider</th><th>Active</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
@@ -45,7 +53,7 @@
       <div class="muted" id="quotes-meta"></div>
       <table id="quotes-table">
         <thead><tr>
-          <th>Symbol</th><th>Price</th><th>Change %</th><th>Day high</th><th>Day low</th><th>Volume</th><th>Source</th><th>Kind</th><th>As of</th>
+          <th>Symbol</th><th>Price</th><th>Change %</th><th>Day high</th><th>Day low</th><th>Volume</th><th>Source</th><th>Kind</th><th>Fresh?</th><th>As of</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -55,7 +63,7 @@
       <h2>Alerts</h2>
       <form id="alert-form" autocomplete="off">
         <input name="symbol" placeholder="Symbol on watchlist" required />
-        <input name="name" placeholder="Alert name" required />
+        <input name="name" placeholder="Alert name" required maxlength="64" />
         <select name="kind">
           <option value="price_above">price above</option>
           <option value="price_below">price below</option>
@@ -68,16 +76,22 @@
           <option value="up">up</option>
           <option value="down">down</option>
         </select>
+        <select name="mode">
+          <option value="recurring">recurring</option>
+          <option value="one_time">one-time</option>
+        </select>
+        <input name="period_seconds" type="number" placeholder="period (s, % change only)" />
+        <label class="inline"><input name="notify_on_create" type="checkbox" /> notify on create</label>
         <button type="submit">Add alert</button>
       </form>
-      <h3>Active rules</h3>
+      <h3>Rules</h3>
       <table id="alerts-table">
-        <thead><tr><th>Symbol</th><th>Name</th><th>Kind</th><th>Threshold</th><th>Direction</th><th>Enabled</th><th>Last fired</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Name</th><th>Kind</th><th>Threshold</th><th>Dir</th><th>Mode</th><th>Enabled</th><th>Armed</th><th>Last fired</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
       <h3>Recent events</h3>
       <table id="alert-events-table">
-        <thead><tr><th>When</th><th>Symbol</th><th>Price</th><th>Message</th><th>Notified</th></tr></thead>
+        <thead><tr><th>When</th><th>Symbol</th><th>Price</th><th>Source</th><th>Kind</th><th>Message</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
@@ -88,22 +102,46 @@
         <input name="symbol" placeholder="Symbol on watchlist" required />
         <input name="quantity" type="number" step="any" placeholder="Quantity" required />
         <input name="cost_basis" type="number" step="any" placeholder="Total cost" required />
-        <input name="currency" placeholder="USD" value="USD" />
-        <input name="note" placeholder="Note (optional)" />
+        <input name="currency" placeholder="USD" value="USD" maxlength="8" />
+        <input name="note" placeholder="Note (optional)" maxlength="2000" />
         <button type="submit">Save position</button>
       </form>
-      <table id="portfolio-table">
-        <thead><tr>
-          <th>Symbol</th><th>Qty</th><th>Avg cost</th><th>Last</th><th>Market value</th><th>Unrealised P&L</th><th>%</th><th>Source</th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
-      <div id="portfolio-totals" class="muted"></div>
+      <div id="portfolio-totals"></div>
+    </section>
+
+    <section id="tab-history" class="panel">
+      <h2>Price History</h2>
+      <form id="history-form" autocomplete="off">
+        <input name="symbol" placeholder="Symbol (e.g. AAPL or COIN:bitcoin)" required />
+        <select name="range">
+          <option value="1mo" selected>1 month</option>
+          <option value="3mo">3 months</option>
+          <option value="6mo">6 months</option>
+          <option value="1y">1 year</option>
+        </select>
+        <select name="interval">
+          <option value="1d" selected>1 day</option>
+          <option value="1wk">1 week</option>
+        </select>
+        <button type="submit">Load</button>
+      </form>
+      <div id="history-wrap"></div>
+      <pre id="history-stats" class="muted"></pre>
     </section>
 
     <section id="tab-status" class="panel">
-      <h2>Monitor Status</h2>
+      <h2>Worker Status</h2>
       <pre id="status-json">loading...</pre>
+    </section>
+
+    <section id="tab-notifications" class="panel">
+      <h2>Notification Outbox</h2>
+      <button id="notify-test">Send test notification</button>
+      <pre id="notify-test-result" class="muted"></pre>
+      <table id="outbox-table">
+        <thead><tr><th>When</th><th>Symbol</th><th>Title</th><th>Status</th><th>Attempts</th><th>Next attempt</th><th>Error</th></tr></thead>
+        <tbody></tbody>
+      </table>
     </section>
   </main>
 

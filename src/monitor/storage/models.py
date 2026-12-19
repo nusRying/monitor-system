@@ -1,7 +1,15 @@
-"""SQLAlchemy models for watchlist, alerts, portfolio, and alert history.
+"""SQLAlchemy models for watchlist, alerts, portfolio, quote cache and outbox.
 
-Schema kept deliberately compact for the first phase; migrations land in a
-later phase.
+The schema is intentionally additive compared to Phase 1:
+
+- ``QuoteCache``       -> latest price observation per symbol written by the
+                          monitor worker; the dashboard reads from here.
+- ``WorkerHeartbeat``  -> single-row health record so the dashboard can
+                          surface worker liveness.
+- ``NotificationOutbox`` -> durable notification queue with bounded retries
+                          and ``pending / delivered / failed`` lifecycle.
+
+Schema version is stored in ``schema_meta`` so migrations can branch on it.
 """
 
 from __future__ import annotations
@@ -26,8 +34,18 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+SCHEMA_VERSION = 2
+
+
 class Base(DeclarativeBase):
     pass
+
+
+class SchemaMeta(Base):
+    __tablename__ = "schema_meta"
+
+    key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    value: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
 class WatchlistItem(Base):
@@ -40,6 +58,16 @@ class WatchlistItem(Base):
     display_name: Mapped[Optional[str]] = mapped_column(String(128))
     note: Mapped[Optional[str]] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Provider preference hint (e.g. "yahoo", "coingecko"); falls back to registry default.
+    preferred_provider: Mapped[Optional[str]] = mapped_column(String(32))
+    # Currency hint - USD for stocks, USD for most crypto. Stored at the row
+    # level so the dashboard can warn when currencies don't add up.
+    quote_currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    # Worker scheduling: next scheduled poll time.
+    next_poll_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_poll_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    # Worker-side round-robin cursor; updated by the engine as items are served.
+    poll_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, onupdate=_utcnow, nullable=False
@@ -51,6 +79,35 @@ class WatchlistItem(Base):
     positions: Mapped[list["PortfolioPosition"]] = relationship(
         back_populates="item", cascade="all, delete-orphan", lazy="selectin"
     )
+
+
+class QuoteCache(Base):
+    """Latest quote observation for a watchlist symbol, written by the worker.
+
+    ``data_kind`` distinguishes live, delayed, last_known_good, historical,
+    demo and unavailable. ``is_fresh`` is computed from freshness thresholds
+    so the dashboard can render a stale-data warning without recomputing.
+    """
+
+    __tablename__ = "quote_cache"
+    __table_args__ = (UniqueConstraint("symbol", name="uq_quote_cache_symbol"),)
+
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    asset_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    price: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    change: Mapped[Optional[float]] = mapped_column(Float)
+    change_percent: Mapped[Optional[float]] = mapped_column(Float)
+    day_high: Mapped[Optional[float]] = mapped_column(Float)
+    day_low: Mapped[Optional[float]] = mapped_column(Float)
+    volume: Mapped[Optional[float]] = mapped_column(Float)
+    market_cap: Mapped[Optional[float]] = mapped_column(Float)
+    quote_timestamp: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    data_kind: Mapped[str] = mapped_column(String(16), default="live", nullable=False)
+    is_fresh: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    error: Mapped[Optional[str]] = mapped_column(Text)
 
 
 class AlertRule(Base):
@@ -65,18 +122,40 @@ class AlertRule(Base):
     kind: Mapped[str] = mapped_column(String(24), nullable=False)
     threshold: Mapped[float] = mapped_column(Float, nullable=False)
     direction: Mapped[str] = mapped_column(String(8), default="above", nullable=False)
+    # ``recurring`` -> fires every time the condition crosses.
+    # ``one_time``  -> fires once, then auto-disables (re-arm manually).
+    mode: Mapped[str] = mapped_column(String(16), default="recurring", nullable=False)
+    # ``percent_change`` alert period in seconds (window over which the
+    # change is measured). None for absolute price alerts.
+    period_seconds: Mapped[Optional[int]] = mapped_column(Integer)
+    # Optional notify-on-create: if True and the rule is *already* satisfied
+    # at creation time, a synthetic event is emitted.
+    notify_on_create: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_evaluated_value: Mapped[Optional[float]] = mapped_column(Float)
     last_fired_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
-    last_value: Mapped[Optional[float]] = mapped_column(Float)
+    last_fired_value: Mapped[Optional[float]] = mapped_column(Float)
+    # ``armed`` flips back to True when the condition resets (e.g. price
+    # drops back below the threshold) so a recurring alert can fire again.
+    armed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    cross_state: Mapped[str] = mapped_column(String(16), default="reset", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow, nullable=False
+    )
 
     item: Mapped["WatchlistItem"] = relationship(back_populates="alerts", lazy="joined")
 
 
 class AlertEvent(Base):
-    """History of fired alerts - prevents duplicates when used together with cooldown."""
+    """History of fired alerts. One row per crossing, deduped by (alert_id,
+    fingerprint) where fingerprint encodes the rule + fired value + source.
+    """
 
     __tablename__ = "alert_events"
+    __table_args__ = (
+        UniqueConstraint("fingerprint", name="uq_alert_event_fingerprint"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     alert_id: Mapped[int] = mapped_column(
@@ -84,8 +163,15 @@ class AlertEvent(Base):
     )
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     price: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
-    notified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    data_kind: Mapped[str] = mapped_column(String(16), default="live", nullable=False)
+    quote_timestamp: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(96), nullable=False)
+    outbox_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("notification_outbox.id", ondelete="SET NULL")
+    )
     fired_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
 
 
@@ -105,3 +191,49 @@ class PortfolioPosition(Base):
     note: Mapped[Optional[str]] = mapped_column(Text)
 
     item: Mapped["WatchlistItem"] = relationship(back_populates="positions", lazy="joined")
+
+
+class WorkerHeartbeat(Base):
+    """One-row-per-worker health record; the dashboard reads it for status."""
+
+    __tablename__ = "worker_heartbeat"
+
+    worker_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_tick_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_full_poll_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    symbols_tracked: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tick_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    alerts_fired: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    polls_succeeded: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    polls_failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+    last_error_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+
+class NotificationOutbox(Base):
+    """Durable notification queue.
+
+    The worker writes a row for every fired alert; a separate dispatcher
+    loop claims pending rows, attempts delivery via Apprise and updates the
+    status. ``fingerprint`` lets the system detect duplicates after a
+    restart without re-firing.
+    """
+
+    __tablename__ = "notification_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    alert_event_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("alert_events.id", ondelete="CASCADE"), index=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+    fingerprint: Mapped[str] = mapped_column(String(96), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)

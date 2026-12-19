@@ -25,18 +25,69 @@ def _isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_LOG_DIR", str(logs))
     monkeypatch.setenv("MONITOR_LOG_LEVEL", "WARNING")
     monkeypatch.setenv("MONITOR_APPRISE_URLS", "")
+    monkeypatch.setenv("MONITOR_API_TOKEN", "")
+    monkeypatch.setenv("MONITOR_DASHBOARD_HOST", "127.0.0.1")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PORT", "0")  # unused in tests
+    monkeypatch.setenv("MONITOR_ALERT_COOLDOWN_SECONDS", "0")  # speed up alert tests
 
-    # Reload any cached settings and drop the cached engine/session so a new
-    # SQLite file in ``tmp_path`` is picked up.
+    # Reload any cached settings and drop the cached engine/session so a
+    # new SQLite file in ``tmp_path`` is picked up.
     from monitor.core.config import get_settings
     from monitor.storage import database as db
 
     get_settings.cache_clear()
-    db._engine = None  # type: ignore[attr-defined]
-    db._SessionLocal = None  # type: ignore[attr-defined]
+    db.reset_engine()
+    yield
+    db.reset_engine()
+    get_settings.cache_clear()
 
+
+@pytest.fixture(autouse=True)
+def _patch_registry(monkeypatch: pytest.MonkeyPatch):
+    """Replace the provider registry with deterministic mock providers by
+    default so unit tests never hit the network.
+
+    Tests that need a real provider can monkeypatch again inside the test
+    body; pytest applies the test-body patch last.
+    """
+    from monitor.core.types import AssetKind
+    from monitor.providers import base as base_mod
+    from monitor.providers import registry as reg_mod
+
+    class FakeProvider(base_mod.MarketDataProvider):
+        name = "fake"
+
+        def supported_kinds(self):
+            return (AssetKind.STOCK, AssetKind.ETF, AssetKind.CRYPTO)
+
+        def get_quote(self, symbol, kind):
+            from datetime import datetime, timezone
+
+            return base_mod.Quote(
+                symbol=symbol.upper(),
+                asset_kind=kind,
+                price=100.0,
+                currency="USD",
+                timestamp=datetime.now(timezone.utc),
+                source=self.name,
+                data_kind="live",
+            )
+
+        def get_history(self, symbol, kind, *, range_="1mo", interval="1d"):
+            return None
+
+    class FakeRegistry:
+        def for_kind(self, kind, name=None):
+            return FakeProvider()
+
+    monkeypatch.setattr(reg_mod, "ProviderRegistry", FakeRegistry)
     yield
 
-    db._engine = None  # type: ignore[attr-defined]
-    db._SessionLocal = None  # type: ignore[attr-defined]
-    get_settings.cache_clear()
+
+@pytest.fixture()
+def fresh_db():
+    """Re-initialize the storage layer with an empty schema."""
+    from monitor.storage import database as db
+    db.reset_engine()
+    db.engine()
+    return db

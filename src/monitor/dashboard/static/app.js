@@ -1,61 +1,138 @@
-const fmtNumber = (v, d = 2) => (v === null || v === undefined) ? "" :
-  Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+// ------------------------------------------------------------------
+// XSS-safe DOM helpers. NEVER use innerHTML with untrusted strings;
+// always prefer textContent or build a cell with createElement/setText.
+// ------------------------------------------------------------------
 
-const fmtPct = (v) => (v === null || v === undefined) ? "" :
-  `${Number(v).toFixed(2)}%`;
-
-const cls = (v) => (v === null || v === undefined) ? "" :
-  Number(v) > 0 ? "up" : Number(v) < 0 ? "down" : "";
-
-async function jget(url) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url} -> ${r.status}`);
-  return r.json();
+function setText(el, value) {
+  el.textContent = value == null ? "" : String(value);
 }
 
-async function jpost(url, body) {
+function cell(tr, value, opts = {}) {
+  const td = document.createElement("td");
+  if (opts.cls) td.className = opts.cls;
+  setText(td, value);
+  tr.appendChild(td);
+  return td;
+}
+
+function fmtNumber(v, d = 2) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "";
+  return Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+}
+
+function fmtPct(v) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "";
+  return `${Number(v).toFixed(2)}%`;
+}
+
+function cls(v) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "";
+  return Number(v) > 0 ? "up" : Number(v) < 0 ? "down" : "";
+}
+
+function fmtTimestamp(s) {
+  if (!s) return "";
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s;
+  return d.toLocaleString();
+}
+
+// ------------------------------------------------------------------
+// Auth token (header-only; never URL parameters).
+// ------------------------------------------------------------------
+
+let API_TOKEN = sessionStorage.getItem("monitor-token") || "";
+
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (API_TOKEN) h["Authorization"] = `Bearer ${API_TOKEN}`;
+  return h;
+}
+
+async function apiGet(url) {
+  const r = await fetch(url, { headers: authHeaders() });
+  return parseOrThrow(r);
+}
+
+async function apiSend(url, method, body) {
   const r = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    method,
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: body == null ? null : JSON.stringify(body),
   });
-  const text = await r.text();
-  if (!r.ok) throw new Error(text || `${url} -> ${r.status}`);
-  return text ? JSON.parse(text) : {};
+  return parseOrThrow(r);
 }
 
-async function jdel(url) {
-  const r = await fetch(url, { method: "DELETE" });
-  if (!r.ok) throw new Error(`${url} -> ${r.status}`);
-  return r.json();
+async function parseOrThrow(r) {
+  if (r.status === 401) {
+    setText(document.getElementById("auth-status"), "Auth required.");
+    throw new Error("401 Unauthorized");
+  }
+  const txt = await r.text();
+  let payload = null;
+  if (txt) {
+    try { payload = JSON.parse(txt); } catch { throw new Error(`${r.status}: ${txt}`); }
+  }
+  if (!r.ok) throw new Error(payload && payload.detail ? payload.detail : `${r.status}`);
+  return payload || {};
 }
+
+// ------------------------------------------------------------------
+// Tabs
+// ------------------------------------------------------------------
 
 function activate(tab) {
-  for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
-  for (const s of document.querySelectorAll(".panel")) s.classList.toggle("active", s.id === `tab-${tab}`);
+  document.querySelectorAll(".tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === tab)
+  );
+  document.querySelectorAll(".panel").forEach((s) =>
+    s.classList.toggle("active", s.id === `tab-${tab}`)
+  );
 }
 
 document.getElementById("tabs").addEventListener("click", (e) => {
   if (e.target.tagName === "BUTTON") activate(e.target.dataset.tab);
 });
 
+document.getElementById("auth-save").addEventListener("click", () => {
+  const v = document.getElementById("api-token").value.trim();
+  API_TOKEN = v;
+  if (v) sessionStorage.setItem("monitor-token", v);
+  else sessionStorage.removeItem("monitor-token");
+  setText(document.getElementById("auth-status"), v ? "Token saved for this session." : "Token cleared.");
+  refreshAll();
+});
+
+// ------------------------------------------------------------------
+// Watchlist
+// ------------------------------------------------------------------
+
 async function refreshWatchlist() {
-  const items = await jget("/api/watchlist");
+  const data = await apiGet("/api/watchlist");
   const tbody = document.querySelector("#watchlist-table tbody");
-  tbody.innerHTML = "";
-  for (const it of items) {
+  tbody.replaceChildren();
+  for (const it of data) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${it.symbol}</td>
-      <td>${it.asset_kind}</td>
-      <td>${it.display_name ?? ""}</td>
-      <td>${it.note ?? ""}</td>
-      <td>${it.active ? `<button class="btn btn-danger" data-rm="${it.symbol}">remove</button>` : "inactive"}</td>`;
+    cell(tr, it.symbol);
+    cell(tr, it.asset_kind);
+    cell(tr, it.display_name);
+    cell(tr, it.note);
+    cell(tr, it.quote_currency);
+    cell(tr, it.preferred_provider || "");
+    cell(tr, it.active ? "yes" : "no");
+    const td = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.className = "btn btn-danger";
+    btn.type = "button";
+    setText(btn, it.active ? "remove" : "deleted");
+    btn.addEventListener("click", async () => {
+      await apiSend(`/api/watchlist/${encodeURIComponent(it.symbol)}`, "DELETE");
+      refreshWatchlist();
+    });
+    td.appendChild(btn);
+    tr.appendChild(td);
     tbody.appendChild(tr);
   }
-  tbody.querySelectorAll("[data-rm]").forEach(b =>
-    b.addEventListener("click", async () => { await jdel(`/api/watchlist/${b.dataset.rm}`); refreshWatchlist(); })
-  );
 }
 
 document.getElementById("add-form").addEventListener("submit", async (e) => {
@@ -64,69 +141,119 @@ document.getElementById("add-form").addEventListener("submit", async (e) => {
   const body = Object.fromEntries(fd.entries());
   body.symbol = body.symbol.trim().toUpperCase();
   if (!body.asset_kind) delete body.asset_kind;
-  try { await jpost("/api/watchlist", body); e.target.reset(); refreshWatchlist(); }
-  catch (err) { alert(err.message); }
+  try {
+    await apiSend("/api/watchlist", "POST", body);
+    e.target.reset();
+    refreshWatchlist();
+  } catch (err) {
+    alert(err.message);
+  }
 });
+
+// ------------------------------------------------------------------
+// Quotes
+// ------------------------------------------------------------------
 
 async function refreshQuotes() {
   const meta = document.getElementById("quotes-meta");
-  meta.textContent = "loading...";
+  setText(meta, "loading...");
   try {
-    const data = await jget("/api/quotes");
+    const data = await apiGet("/api/quotes");
     const tbody = document.querySelector("#quotes-table tbody");
-    tbody.innerHTML = "";
-    let count = 0;
+    tbody.replaceChildren();
+    let live = 0, delayed = 0, stale = 0, unavailable = 0;
     for (const q of data.quotes) {
-      count++;
       const tr = document.createElement("tr");
-      tr.innerHTML = `
-        <td>${q.symbol}</td>
-        <td>${fmtNumber(q.price)} ${q.currency}</td>
-        <td class="${cls(q.change_percent)}">${fmtPct(q.change_percent)}</td>
-        <td>${fmtNumber(q.day_high)}</td>
-        <td>${fmtNumber(q.day_low)}</td>
-        <td>${q.volume ? Number(q.volume).toLocaleString() : ""}</td>
-        <td>${q.source}</td>
-        <td>${q.data_kind}</td>
-        <td>${q.timestamp ? new Date(q.timestamp).toLocaleString() : ""}</td>`;
+      cell(tr, q.symbol);
+      cell(tr, q.price == null ? "" : `${fmtNumber(q.price)} ${q.quote_currency}`);
+      const chgTd = cell(tr, fmtPct(q.change_percent), { cls: cls(q.change_percent) });
+      chgTd.classList.add(cls(q.change_percent));
+      cell(tr, fmtNumber(q.day_high));
+      cell(tr, fmtNumber(q.day_low));
+      cell(tr, q.volume ? Number(q.volume).toLocaleString() : "");
+      cell(tr, q.source || "");
+      const kindTd = cell(tr, q.data_kind);
+      if (q.data_kind === "unavailable") kindTd.classList.add("bad");
+      else if (!q.is_fresh) kindTd.classList.add("warn");
+      const freshTd = cell(tr, q.is_fresh ? "fresh" : "stale");
+      freshTd.classList.add(q.is_fresh ? "up" : "warn");
+      cell(tr, fmtTimestamp(q.timestamp));
       tbody.appendChild(tr);
+      if (q.data_kind === "live") live++;
+      else if (q.data_kind === "delayed") delayed++;
+      else if (q.data_kind === "unavailable") unavailable++;
+      else if (!q.is_fresh) stale++;
     }
-    const errs = (data.errors || []).map(e => `${e.symbol}: ${e.error}`).join("; ");
-    meta.textContent = `${count} quotes${errs ? ` — errors: ${errs}` : ""}`;
+    const notes = [];
+    if (data.stale_symbols?.length) notes.push(`stale: ${data.stale_symbols.join(", ")}`);
+    if (data.unavailable_symbols?.length) notes.push(`unavailable: ${data.unavailable_symbols.join(", ")}`);
+    setText(
+      meta,
+      `${data.quotes.length} symbols · ${live} live · ${delayed} delayed · ${stale} stale · ${unavailable} unavailable${notes.length ? " — " + notes.join(" | ") : ""} (served from ${data.fetched_via})`
+    );
   } catch (err) {
-    meta.textContent = "failed to load: " + err.message;
+    setText(meta, "failed to load: " + err.message);
   }
 }
 
+// ------------------------------------------------------------------
+// Alerts
+// ------------------------------------------------------------------
+
 async function refreshAlerts() {
   const [rules, events] = await Promise.all([
-    jget("/api/alerts"),
-    jget("/api/alerts/events?limit=20"),
+    apiGet("/api/alerts"),
+    apiGet("/api/alerts/events?limit=20"),
   ]);
   const tbody = document.querySelector("#alerts-table tbody");
-  tbody.innerHTML = "";
+  tbody.replaceChildren();
   for (const r of rules) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${r.symbol}</td>
-      <td>${r.name}</td>
-      <td>${r.kind}</td>
-      <td>${fmtNumber(r.threshold, 4)}</td>
-      <td>${r.direction}</td>
-      <td>${r.enabled ? "yes" : "no"}</td>
-      <td>${r.last_fired_at ? new Date(r.last_fired_at).toLocaleString() : "never"}</td>`;
+    cell(tr, r.symbol);
+    cell(tr, r.name);
+    cell(tr, r.kind);
+    cell(tr, fmtNumber(r.threshold, 4));
+    cell(tr, r.direction);
+    cell(tr, r.mode);
+    const enabledTd = cell(tr, r.enabled ? "yes" : "no");
+    enabledTd.classList.add(r.enabled ? "up" : "warn");
+    const armedTd = cell(tr, r.armed ? "armed" : "disarmed");
+    armedTd.classList.add(r.armed ? "up" : "warn");
+    cell(tr, r.last_fired_at ? fmtTimestamp(r.last_fired_at) : "never");
+    const td = document.createElement("td");
+    const toggle = document.createElement("button");
+    toggle.className = "btn";
+    toggle.type = "button";
+    setText(toggle, r.enabled ? "disable" : "enable");
+    toggle.addEventListener("click", async () => {
+      await apiSend(`/api/alerts/${r.id}/enabled`, "POST", { enabled: !r.enabled });
+      refreshAlerts();
+    });
+    const del = document.createElement("button");
+    del.className = "btn btn-danger";
+    del.type = "button";
+    setText(del, "delete");
+    del.style.marginLeft = "0.4rem";
+    del.addEventListener("click", async () => {
+      if (!confirm(`Delete alert ${r.name}?`)) return;
+      await apiSend(`/api/alerts/${r.id}`, "DELETE");
+      refreshAlerts();
+    });
+    td.appendChild(toggle);
+    td.appendChild(del);
+    tr.appendChild(td);
     tbody.appendChild(tr);
   }
   const etbody = document.querySelector("#alert-events-table tbody");
-  etbody.innerHTML = "";
-  for (const e of events) {
+  etbody.replaceChildren();
+  for (const ev of events) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${new Date(e.fired_at).toLocaleString()}</td>
-      <td>${e.symbol}</td>
-      <td>${fmtNumber(e.price)}</td>
-      <td>${e.message}</td>
-      <td>${e.notified ? "yes" : "no"}</td>`;
+    cell(tr, fmtTimestamp(ev.fired_at));
+    cell(tr, ev.symbol);
+    cell(tr, fmtNumber(ev.price));
+    cell(tr, ev.source);
+    cell(tr, ev.data_kind);
+    cell(tr, ev.message);
     etbody.appendChild(tr);
   }
 }
@@ -137,30 +264,67 @@ document.getElementById("alert-form").addEventListener("submit", async (e) => {
   const body = Object.fromEntries(fd.entries());
   body.symbol = body.symbol.trim().toUpperCase();
   body.threshold = Number(body.threshold);
-  try { await jpost("/api/alerts", body); e.target.reset(); refreshAlerts(); }
-  catch (err) { alert(err.message); }
+  if (body.period_seconds) body.period_seconds = Number(body.period_seconds);
+  else delete body.period_seconds;
+  body.notify_on_create = fd.get("notify_on_create") === "on";
+  try {
+    await apiSend("/api/alerts", "POST", body);
+    e.target.reset();
+    refreshAlerts();
+  } catch (err) {
+    alert(err.message);
+  }
 });
 
+// ------------------------------------------------------------------
+// Portfolio (currency-aware)
+// ------------------------------------------------------------------
+
 async function refreshPortfolio() {
-  const data = await jget("/api/portfolio");
-  const tbody = document.querySelector("#portfolio-table tbody");
-  tbody.innerHTML = "";
-  for (const p of data.positions) {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${p.symbol}</td>
-      <td>${fmtNumber(p.quantity, 4)}</td>
-      <td>${fmtNumber(p.avg_cost)} ${p.currency}</td>
-      <td>${fmtNumber(p.price)}</td>
-      <td>${fmtNumber(p.market_value)} ${p.currency}</td>
-      <td class="${cls(p.unrealized_pnl)}">${fmtNumber(p.unrealized_pnl)}</td>
-      <td class="${cls(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</td>
-      <td>${p.price_source}</td>`;
-    tbody.appendChild(tr);
+  const data = await apiGet("/api/portfolio");
+  const wrap = document.getElementById("portfolio-totals");
+  wrap.replaceChildren();
+  for (const [currency, group] of Object.entries(data.by_currency)) {
+    const h = document.createElement("h3");
+    setText(h, `Positions in ${currency}`);
+    wrap.appendChild(h);
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const trh = document.createElement("tr");
+    ["Symbol", "Qty", "Avg cost", "Last", "Market value", "P&L", "%", "Source", "Fresh"].forEach((label) => {
+      const th = document.createElement("th");
+      setText(th, label);
+      trh.appendChild(th);
+    });
+    thead.appendChild(trh);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const p of group.positions) {
+      const tr = document.createElement("tr");
+      cell(tr, p.symbol);
+      cell(tr, fmtNumber(p.quantity, 4));
+      cell(tr, fmtNumber(p.avg_cost));
+      cell(tr, p.price == null ? "n/a" : fmtNumber(p.price));
+      cell(tr, p.market_value == null ? "n/a" : fmtNumber(p.market_value));
+      const pnlTd = cell(tr, p.unrealized_pnl == null ? "n/a" : fmtNumber(p.unrealized_pnl), { cls: cls(p.unrealized_pnl) });
+      pnlTd.classList.add(cls(p.unrealized_pnl));
+      cell(tr, fmtPct(p.unrealized_pnl_pct), { cls: cls(p.unrealized_pnl_pct) });
+      cell(tr, p.source || "");
+      const freshTd = cell(tr, p.is_fresh ? "fresh" : (p.data_kind === "unavailable" ? "unavailable" : "stale"));
+      freshTd.classList.add(p.is_fresh ? "up" : (p.data_kind === "unavailable" ? "bad" : "warn"));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    const totals = group.totals;
+    const t = document.createElement("div");
+    t.className = "muted";
+    setText(
+      t,
+      `${currency} totals · positions=${totals.positions} · unavailable=${totals.unavailable} · cost=${fmtNumber(totals.total_cost)} · value=${fmtNumber(totals.total_market_value)} · P&L=${fmtNumber(totals.unrealized_pnl)} (${fmtPct(totals.unrealized_pnl_pct)})`
+    );
+    wrap.appendChild(t);
   }
-  const totals = data.totals;
-  document.getElementById("portfolio-totals").textContent =
-    `Positions: ${totals.positions} · Cost: ${fmtNumber(totals.total_cost)} · Value: ${fmtNumber(totals.total_market_value)} · Unrealised P&L: ${fmtNumber(totals.unrealized_pnl)} (${fmtPct(totals.unrealized_pnl_pct)})`;
 }
 
 document.getElementById("position-form").addEventListener("submit", async (e) => {
@@ -170,17 +334,201 @@ document.getElementById("position-form").addEventListener("submit", async (e) =>
   body.symbol = body.symbol.trim().toUpperCase();
   body.quantity = Number(body.quantity);
   body.cost_basis = Number(body.cost_basis);
-  try { await jpost("/api/portfolio", body); e.target.reset(); refreshPortfolio(); }
-  catch (err) { alert(err.message); }
+  try {
+    await apiSend("/api/portfolio", "POST", body);
+    e.target.reset();
+    refreshPortfolio();
+  } catch (err) {
+    alert(err.message);
+  }
 });
 
+// ------------------------------------------------------------------
+// History / inline SVG chart (no external library required)
+// ------------------------------------------------------------------
+
+let historyChart = null;
+
+function renderSvgChart(container, bars, symbol, source) {
+  container.replaceChildren();
+  if (!bars || bars.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    setText(p, "No history returned.");
+    container.appendChild(p);
+    return;
+  }
+  const width = Math.max(640, container.clientWidth || 800);
+  const height = 320;
+  const pad = { left: 50, right: 12, top: 18, bottom: 28 };
+  const innerW = width - pad.left - pad.right;
+  const innerH = height - pad.top - pad.bottom;
+
+  const closes = bars.map((b) => Number(b.close));
+  const minC = Math.min(...closes);
+  const maxC = Math.max(...closes);
+  const range = maxC - minC || 1;
+
+  const svgNs = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.style.background = "var(--panel)";
+  svg.style.borderRadius = "8px";
+  svg.style.border = "1px solid var(--border)";
+
+  // Axes (gridlines + labels)
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.top + (innerH / 4) * i;
+    const line = document.createElementNS(svgNs, "line");
+    line.setAttribute("x1", String(pad.left));
+    line.setAttribute("x2", String(width - pad.right));
+    line.setAttribute("y1", String(y));
+    line.setAttribute("y2", String(y));
+    line.setAttribute("stroke", "#232735");
+    line.setAttribute("stroke-width", "1");
+    svg.appendChild(line);
+    const value = maxC - (range / 4) * i;
+    const txt = document.createElementNS(svgNs, "text");
+    txt.setAttribute("x", String(pad.left - 6));
+    txt.setAttribute("y", String(y + 4));
+    txt.setAttribute("text-anchor", "end");
+    txt.setAttribute("fill", "#8a93a6");
+    txt.setAttribute("font-size", "11");
+    setText(txt, value.toFixed(2));
+    svg.appendChild(txt);
+  }
+
+  // Line + area
+  const step = innerW / Math.max(1, bars.length - 1);
+  let dLine = "";
+  let dArea = "";
+  bars.forEach((bar, i) => {
+    const x = pad.left + step * i;
+    const y = pad.top + innerH - ((Number(bar.close) - minC) / range) * innerH;
+    dLine += (i === 0 ? "M" : "L") + x.toFixed(2) + "," + y.toFixed(2) + " ";
+    dArea += (i === 0 ? "M" : "L") + x.toFixed(2) + "," + y.toFixed(2) + " ";
+  });
+  dArea += `L${(pad.left + innerW).toFixed(2)},${(pad.top + innerH).toFixed(2)} L${pad.left.toFixed(2)},${(pad.top + innerH).toFixed(2)} Z`;
+
+  const area = document.createElementNS(svgNs, "path");
+  area.setAttribute("d", dArea);
+  area.setAttribute("fill", "rgba(78,161,255,0.18)");
+  svg.appendChild(area);
+
+  const line = document.createElementNS(svgNs, "path");
+  line.setAttribute("d", dLine.trim());
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "#4ea1ff");
+  line.setAttribute("stroke-width", "1.6");
+  svg.appendChild(line);
+
+  // Title
+  const title = document.createElementNS(svgNs, "text");
+  title.setAttribute("x", String(pad.left));
+  title.setAttribute("y", "14");
+  title.setAttribute("fill", "#e8eaf0");
+  title.setAttribute("font-size", "12");
+  setText(title, `${symbol} close — source: ${source}`);
+  svg.appendChild(title);
+
+  // X-axis labels (first / middle / last)
+  const labels = [
+    { idx: 0, anchor: "start" },
+    { idx: Math.floor((bars.length - 1) / 2), anchor: "middle" },
+    { idx: bars.length - 1, anchor: "end" },
+  ];
+  for (const l of labels) {
+    const x = pad.left + step * l.idx;
+    const txt = document.createElementNS(svgNs, "text");
+    txt.setAttribute("x", String(x));
+    txt.setAttribute("y", String(height - 8));
+    txt.setAttribute("text-anchor", l.anchor);
+    txt.setAttribute("fill", "#8a93a6");
+    txt.setAttribute("font-size", "11");
+    const ts = bars[l.idx].timestamp.split("T")[0];
+    setText(txt, ts);
+    svg.appendChild(txt);
+  }
+  container.appendChild(svg);
+}
+
+async function loadHistory(symbol, range, interval) {
+  const data = await apiGet(`/api/history/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}`);
+  const wrap = document.getElementById("history-wrap");
+  renderSvgChart(wrap, data.bars, data.symbol, data.source);
+  document.getElementById("history-stats").textContent = JSON.stringify(data.stats, null, 2);
+}
+
+document.getElementById("history-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    await loadHistory(fd.get("symbol"), fd.get("range"), fd.get("interval"));
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+// ------------------------------------------------------------------
+// Worker status
+// ------------------------------------------------------------------
+
 async function refreshStatus() {
-  const data = await jget("/api/status");
+  const data = await apiGet("/api/status");
   document.getElementById("status-json").textContent = JSON.stringify(data, null, 2);
 }
 
+// ------------------------------------------------------------------
+// Notification outbox
+// ------------------------------------------------------------------
+
+async function refreshOutbox() {
+  const data = await apiGet("/api/notifications?limit=30");
+  const tbody = document.querySelector("#outbox-table tbody");
+  tbody.replaceChildren();
+  for (const n of data) {
+    const tr = document.createElement("tr");
+    cell(tr, fmtTimestamp(n.created_at));
+    cell(tr, n.symbol);
+    cell(tr, n.title);
+    const statusTd = cell(tr, n.status);
+    if (n.status === "delivered") statusTd.classList.add("up");
+    else if (n.status === "failed") statusTd.classList.add("bad");
+    else statusTd.classList.add("warn");
+    cell(tr, n.attempts);
+    cell(tr, fmtTimestamp(n.next_attempt_at));
+    cell(tr, n.last_error || "");
+    tbody.appendChild(tr);
+  }
+}
+
+document.getElementById("notify-test").addEventListener("click", async () => {
+  const out = document.getElementById("notify-test-result");
+  setText(out, "sending test...");
+  try {
+    const data = await apiSend("/api/notify-test", "POST", {});
+    setText(out, JSON.stringify(data, null, 2));
+    refreshOutbox();
+  } catch (err) {
+    setText(out, "error: " + err.message);
+  }
+});
+
+// ------------------------------------------------------------------
+// Periodic refresh
+// ------------------------------------------------------------------
+
 async function refreshAll() {
-  await Promise.allSettled([refreshWatchlist(), refreshQuotes(), refreshAlerts(), refreshPortfolio(), refreshStatus()]);
+  await Promise.allSettled([
+    refreshWatchlist(),
+    refreshQuotes(),
+    refreshAlerts(),
+    refreshPortfolio(),
+    refreshStatus(),
+    refreshOutbox(),
+  ]);
 }
 
 refreshAll();
