@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class Base(DeclarativeBase):
@@ -316,8 +316,11 @@ class FundamentalSnapshot(Base):
 class ResearchSnapshot(Base):
     """Versioned research output for a single symbol + scoring model.
 
-    ``scoring_model_version`` captures the model identifier; we keep
-    history so future backtests can replay earlier model runs.
+    Each snapshot stores the model output, raw inputs the model saw,
+    indicator metrics, evidence (rationale, missing metrics) and
+    provenance. Historical snapshots are immutable - new evaluations
+    write new rows with a fresh ``captured_at`` timestamp; the existing
+    ``uq_research_snapshot`` constraint makes that explicit.
     """
 
     __tablename__ = "research_snapshots"
@@ -330,19 +333,75 @@ class ResearchSnapshot(Base):
     asset_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     model_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     scoring_model_version: Mapped[str] = mapped_column(String(32), default="1")
+    # Components.
     overall_score: Mapped[float] = mapped_column(Float, nullable=False)
     valuation_score: Mapped[float] = mapped_column(Float, nullable=False)
     quality_score: Mapped[float] = mapped_column(Float, nullable=False)
     growth_score: Mapped[float] = mapped_column(Float, nullable=False)
     momentum_score: Mapped[float] = mapped_column(Float, nullable=False)
     risk_score: Mapped[float] = mapped_column(Float, nullable=False)
+    # Evidence / completeness.
     data_completeness: Mapped[float] = mapped_column(Float, nullable=False)
+    category_coverage_json: Mapped[str] = mapped_column(Text, default="{}")
+    required_evidence_met: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_stale: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_actionable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Free-text layers.
     rationale_json: Mapped[str] = mapped_column(Text, default="{}")
     risks_json: Mapped[str] = mapped_column(Text, default="{}")
     positives_json: Mapped[str] = mapped_column(Text, default="{}")
     negatives_json: Mapped[str] = mapped_column(Text, default="{}")
+    missing_metrics_json: Mapped[str] = mapped_column(Text, default="[]")
     is_complete: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    # Provenance + inputs.
+    raw_inputs_json: Mapped[str] = mapped_column(Text, default="{}")
+    indicator_metrics_json: Mapped[str] = mapped_column(Text, default="{}")
+    sources_json: Mapped[str] = mapped_column(Text, default="[]")
+    metrics_as_of: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    data_freshness_days: Mapped[Optional[int]] = mapped_column(Integer)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False, index=True)
+
+    def to_dict(self) -> dict:
+        import json as _json
+
+        def _load(s):
+            if not s:
+                return {}
+            try:
+                return _json.loads(s)
+            except ValueError:
+                return {}
+
+        return {
+            "id": self.id,
+            "symbol": self.symbol,
+            "asset_kind": self.asset_kind,
+            "model_id": self.model_id,
+            "scoring_model_version": self.scoring_model_version,
+            "overall_score": round(self.overall_score, 4),
+            "valuation_score": round(self.valuation_score, 4),
+            "quality_score": round(self.quality_score, 4),
+            "growth_score": round(self.growth_score, 4),
+            "momentum_score": round(self.momentum_score, 4),
+            "risk_score": round(self.risk_score, 4),
+            "data_completeness": round(self.data_completeness, 4),
+            "category_coverage": _load(self.category_coverage_json),
+            "required_evidence_met": bool(self.required_evidence_met),
+            "is_stale": bool(self.is_stale),
+            "is_actionable": bool(self.is_actionable),
+            "rationale": _load(self.rationale_json),
+            "risks": _load(self.risks_json),
+            "positives": _load(self.positives_json),
+            "negatives": _load(self.negatives_json),
+            "missing_metrics": _load(self.missing_metrics_json),
+            "is_complete": bool(self.is_complete),
+            "raw_inputs": _load(self.raw_inputs_json),
+            "indicator_metrics": _load(self.indicator_metrics_json),
+            "sources": _load(self.sources_json),
+            "metrics_as_of": self.metrics_as_of.isoformat() if self.metrics_as_of else None,
+            "data_freshness_days": self.data_freshness_days,
+            "captured_at": self.captured_at.isoformat() if self.captured_at else None,
+        }
 
 
 class NewsItem(Base):

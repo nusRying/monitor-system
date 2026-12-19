@@ -1,434 +1,874 @@
 """Investment opportunity scanner.
 
-Given a universe (a list of equity/ETF/crypto symbols) and the
-``monitor.research.providers`` infrastructure, the scanner:
+This module orchestrates one full research pass per symbol:
 
-1. Fetches fundamentals (SEC + Yahoo ratios) for each equity ticker.
-2. Fetches technical indicators (SMA / EMA / RSI / MACD / 52w / vol)
-   from the cached price history.
-3. Runs the asset-kind-specific scoring model.
-4. Persists a versioned :class:`ResearchSnapshot` per symbol.
+1. Resolve symbol -> asset type (stock / etf / crypto).
+2. Resolve symbol -> CIK (equities only; ETFs use Yahoo only; crypto uses
+   CoinGecko + Yahoo).
+3. Fetch historical price history (Yahoo daily for equities/ETFs/crypto;
+   CoinGecko free caps at 365 days so we use Yahoo as the primary
+   historical source for all asset classes).
+4. Fetch fundamentals:
+   - stocks: SEC EDGAR companyfacts API + Yahoo ratios
+   - ETFs: Yahoo ratios only (no AUM/expense from SEC)
+   - crypto: CoinGecko /coins/{id} + Yahoo history
+5. Compute technical indicators on the cached history (>= 250 daily
+   bars for equities, >= 90 daily bars for crypto to allow meaningful
+   SMA-style metrics).
+6. Build scoring inputs from these sources.
+7. Compute the score, decide ``is_actionable``.
+8. Persist the snapshot via ``monitor.storage.database.record_research_snapshot``.
+9. Return truthful status (success / skipped with reason).
 
-Scanning is honest about missing data: a symbol with no fundamentals
-gets an ``is_complete=False`` snapshot and a low overall score; we do
-not invent metrics to lift it.
+Same code path is used by the dashboard ``/api/research/scan`` and by
+the persistent research scheduler.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
 from monitor.core.logging import get_logger
 from monitor.research.models.scoring import (
+    CRYPTO_MANDATORY,
     CRYPTO_MODEL_VERSION,
+    CRYPTO_WEIGHTS,
+    CryptoInputs,
+    EQUITY_MANDATORY,
     EQUITY_MODEL_VERSION,
+    ETF_MANDATORY,
     ETF_MODEL_VERSION,
     EquityInputs,
     EtfInputs,
-    CryptoInputs,
+    FundamentalObservation,
     ResearchScore,
     score_crypto,
     score_equity,
     score_etf,
 )
-from monitor.research.providers.aggregator import (
-    AggregatedMetric,
-    fetch_metrics_for_ticker,
-)
 from monitor.research.providers.sec_edgar import (
-    CONCEPT_REGISTRY,
+    DEFAULT_USER_AGENT,
+    ForeignIssuerError,
     SecEdgarError,
     SecEdgarRateLimited,
+    compute_debt_to_equity,
+    compute_fcf,
+    compute_gross_margin,
+    compute_operating_margin,
+    compute_roe,
+    compute_yoy,
+    fetch_all_metrics,
+    fetch_metric,
+    latest_period,
+    prior_year_period,
+    reset_ticker_table_cache,
+    resolve_cik,
 )
-from monitor.research.providers.yahoo_ratios import fetch_ratio_snapshot
-from monitor.research.technical.indicators import compute_indicators
+from monitor.research.providers.yahoo_ratios import YahooRatioSnapshot, fetch_ratio_snapshot
+from monitor.research.technical.indicators import IndicatorSet, compute_indicators
 from monitor.storage import database as db
 
 LOG = get_logger(__name__)
 
 
-def _safe_div(num: Optional[float], den: Optional[float]) -> Optional[float]:
-    if num is None or den is None or den == 0:
-        return None
-    return num / den
-
-
-def _yoy(metric_name: str, current: Optional[float], prior: Optional[float]) -> Optional[float]:
-    if current is None or prior is None or prior == 0:
-        return None
-    return (current - prior) / abs(prior)
-
-
-def _safe_float(value) -> Optional[float]:
-    if value is None:
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
-
-
-def _resolve_dispatcher(record_alert=False):
-    """Return a no-op dispatcher for the scanner's runner.
-
-    The scanner runs in-process during tests; real notifications go
-    through ``monitor.worker``. Returning ``None`` is fine.
-    """
-    return None
-
-
 # ---------------------------------------------------------------------------
-# Default universe (Phase 3 starting configuration).
+# Default universes. Phase 3B lists these as the starting set;
+# they are configurable in code and overridable by the scheduler.
 # ---------------------------------------------------------------------------
-
 
 DEFAULT_EQUITY_UNIVERSE: List[str] = [
-    "NVDA",
-    "AMD",
-    "MSFT",
-    "GOOGL",
-    "AVGO",
-    "TSM",
-    "AAPL",
-    "AMZN",
-    "META",
-    "NFLX",
+    # Mega-cap / large-cap US technology
+    "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NFLX",
+    # Semiconductors
+    "NVDA", "AMD", "AVGO", "TSM", "QCOM", "TXN", "INTC", "MU",
+    # Established large-cap
+    "JPM", "BAC", "WFC", "XOM", "CVX", "JNJ", "PG", "KO", "PEP", "MCD",
+    # Growth
+    "SHOP", "SNOW", "DDOG", "NET", "CRWD", "PANW", "ZS",
+    # Established profitable
+    "MSFT", "AAPL", "V", "MA", "ADBE", "AVGO", "COST", "HD", "LOW",
+    # Healthcare
+    "UNH", "LLY", "PFE", "ABBV", "MRK", "TMO", "ABT",
+    # Consumer
+    "NKE", "SBUX", "TGT", "WMT",
+    # Industrial / Energy
+    "CAT", "DE", "BA", "GE", "LIN",
+    # Communications / media
+    "DIS", "NFLX", "T",
+    # Crypto-adjacent
+    "COIN", "MSTR",
 ]
+# Dedup while preserving order
+DEFAULT_EQUITY_UNIVERSE = list(dict.fromkeys(DEFAULT_EQUITY_UNIVERSE))
 
 DEFAULT_ETF_UNIVERSE: List[str] = [
-    "SPY",
-    "QQQ",
-    "VOO",
-    "VTI",
-    "DIA",
-    "IWM",
+    # Broad-market
+    "SPY", "QQQ", "VOO", "VTI", "DIA", "IWM", "SCHB",
+    # Sector
+    "XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLE", "XLI", "XLB", "XLU",
+    # Thematic / growth
+    "VGT", "SOXX", "SMH", "IBB", "KOMP",
+    # Income / bond
+    "AGG", "BND", "TLT", "HYG", "LQD",
 ]
+DEFAULT_ETF_UNIVERSE = list(dict.fromkeys(DEFAULT_ETF_UNIVERSE))
 
 DEFAULT_CRYPTO_UNIVERSE: List[str] = [
-    "COIN:bitcoin",
-    "COIN:ethereum",
-    "COIN:solana",
+    "COIN:bitcoin", "COIN:ethereum", "COIN:solana", "COIN:binancecoin",
+    "COIN:cardano", "COIN:polkadot", "COIN:solana", "COIN:chainlink",
+    "COIN:avalanche-2", "COIN:polygon", "COIN:uniswap", "COIN:litecoin",
+    "COIN:stellar", "COIN:cosmos", "COIN:monero", "COIN:tron",
+    "COIN:filecoin", "COIN:near", "COIN:aptos", "COIN:sui",
+    "COIN:arbitrum", "COIN:optimism", "COIN:aptos", "COIN:hedera-hashgraph",
+    "COIN:maker", "COIN:render-token", "COIN:the-graph",
+    "COIN:fantom", "COIN:sei-network", "COIN:injective-protocol",
+    "COIN:celo", "COIN:kava", "COIN:threshold",
 ]
+DEFAULT_CRYPTO_UNIVERSE = list(dict.fromkeys(DEFAULT_CRYPTO_UNIVERSE))
+
+
+# Yahoo symbol normalisation. We expose ``yahoo_symbol_for`` so a single
+# canonical translation happens here, not in every caller.
+def yahoo_symbol_for(symbol: str, asset_kind: str) -> str:
+    raw = symbol.strip().upper()
+    if asset_kind == "crypto":
+        if raw.startswith("COIN:"):
+            return raw.split(":", 1)[1].replace("-", " ")
+        return raw
+    return raw
+
+
+def coingecko_id_for(symbol: str) -> str:
+    raw = symbol.strip().upper()
+    if raw.startswith("COIN:"):
+        return raw.split(":", 1)[1].lower()
+    return raw.lower()
 
 
 # ---------------------------------------------------------------------------
-# Equity scoring wiring
+# Price-history helpers.
 # ---------------------------------------------------------------------------
 
+YAHOO_HISTORY_MAX_RANGE = {
+    # Use ranges long enough for SMA200 + 1y return + 2y comp on
+    # equities and ETFs. Yahoo Finance's chart endpoint supports up to
+    # ``max`` for these tickers; we use 5y for major US equities and
+    # 2y for everything else (cryptos are limited to 730 days by Yahoo).
+    "equity_5y": "5y",
+    "equity_2y": "2y",
+    "etf_5y": "5y",
+    "etf_2y": "2y",
+    "crypto_max": "max",
+}
 
-def build_equity_inputs(
+
+def fetch_yahoo_history(
     symbol: str,
     *,
-    sec_provider,
-    yahoo_provider=fetch_ratio_snapshot,
-) -> Tuple[EquityInputs, Dict[str, AggregatedMetric]]:
-    fundamentals: Dict[str, AggregatedMetric] = {}
-    try:
-        fundamentals = fetch_metrics_for_ticker(
-            symbol, sec_provider=sec_provider, metrics=list(CONCEPT_REGISTRY.keys())
+    asset_kind: str,
+    interval: str = "1d",
+    range_override: Optional[str] = None,
+    timeout: float = 20.0,
+) -> pd.DataFrame:
+    """Fetch Yahoo daily history for a symbol.
+
+    Crypto symbols must be passed in Yahoo format (``BTC-USD``) or
+    returned empty. We do not fabricate values for missing bars; we
+    return whatever Yahoo provides.
+    """
+    import requests as _requests
+
+    raw = yahoo_symbol_for(symbol, asset_kind)
+    if asset_kind == "crypto":
+        # Yahoo requires ``BTC-USD`` style for crypto.
+        if "-" not in raw:
+            return pd.DataFrame()
+    if range_override:
+        range_ = range_override
+    else:
+        range_ = (
+            YAHOO_HISTORY_MAX_RANGE["crypto_max"]
+            if asset_kind == "crypto"
+            else (YAHOO_HISTORY_MAX_RANGE["equity_5y"] if asset_kind == "stock" else YAHOO_HISTORY_MAX_RANGE["etf_5y"])
         )
-    except (SecEdgarError, SecEdgarRateLimited) as exc:
-        LOG.warning("scanner.sec.failed symbol=%s err=%s", symbol, exc)
-
-    # Ratios (Yahoo).
-    snapshot = None
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{raw}"
+    params = {"range": range_, "interval": interval, "events": "div,split"}
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     try:
-        snapshot = yahoo_provider(symbol)
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("scanner.yahoo.failed symbol=%s err=%s", symbol, exc)
-
-    rev = fundamentals.get("revenue")
-    ni = fundamentals.get("net_income")
-    eps = fundamentals.get("eps_diluted")
-    assets = fundamentals.get("total_assets")
-    liab = fundamentals.get("total_liabilities")
-    equity = fundamentals.get("stockholders_equity")
-    debt = fundamentals.get("long_term_debt")
-    ocf = fundamentals.get("operating_cash_flow")
-    capex = fundamentals.get("capital_expenditures")
-    shares = fundamentals.get("weighted_avg_shares_diluted")
-
-    # YoY growth uses the previous period (sorted in AggregatedMetric).
-    rev_yoy = _yoy("revenue", _safe_float(rev.value) if rev else None, _safe_float(rev.prior) if rev else None)
-    ni_yoy = _yoy("net_income", _safe_float(ni.value) if ni else None, _safe_float(ni.prior) if ni else None)
-    fcf = (
-        (_safe_float(ocf.value) if ocf else None)
-        and ((_safe_float(ocf.value) if ocf else 0) - (_safe_float(capex.value) if capex else 0))
-    )
-    if isinstance(fcf, bool):  # `and` chain
-        fcf = None
-    if ocf and capex:
-        try:
-            fcf = float(ocf.value) - float(capex.value)
-        except (TypeError, ValueError):
-            fcf = None
-
-    # Margins: not directly available from XBRL concepts here (would
-    # need GrossProfit and OperatingIncomeLoss filtered by frame);
-    # we surface them as ``None`` rather than fabricate.
-    gross_margin = None
-    operating_margin = None
-    roe = None
-    debt_to_equity = _safe_div(_safe_float(debt.value) if debt else None, _safe_float(equity.value) if equity else None)
-    fcf_positive = (fcf is not None and fcf > 0) if fcf is not None else None
-
-    trailing_pe = snapshot.trailing_pe if snapshot else None
-    price_to_book = snapshot.price_to_book if snapshot else None
-    price_to_sales = snapshot.price_to_sales_trailing_12m if snapshot else None
-    earnings_yield = _safe_div(_safe_float(snapshot.earnings_per_share_trailing_12m) if snapshot else None, snapshot.price if snapshot else None)
-    book_value = snapshot.book_value if snapshot else None
-
-    return (
-        EquityInputs(
-            trailing_pe=trailing_pe,
-            price_to_book=price_to_book,
-            price_to_sales=price_to_sales,
-            earnings_yield=earnings_yield,
-            gross_margin=gross_margin,
-            operating_margin=operating_margin,
-            roe=roe,
-            debt_to_equity=debt_to_equity,
-            free_cash_flow_positive=fcf_positive,
-            revenue_yoy=rev_yoy,
-            earnings_yoy=ni_yoy,
-            fcf_yoy=None,  # we don't have historical FCF here
-            return_3m=None,
-            return_1y=None,
-            rsi_14=None,
-            volatility_30d=None,
-            max_drawdown=None,
-            beta=None,
-        ),
-        fundamentals,
-    )
-
-
-def build_etf_inputs(symbol: str, *, yahoo_provider=fetch_ratio_snapshot) -> EtfInputs:
-    snapshot = None
+        resp = _requests.get(url, params=params, headers=headers, timeout=timeout)
+    except _requests.RequestException as exc:
+        LOG.warning("yahoo.history.network symbol=%s err=%s", symbol, exc)
+        return pd.DataFrame()
+    if resp.status_code != 200:
+        LOG.warning("yahoo.history.http symbol=%s status=%s", symbol, resp.status_code)
+        return pd.DataFrame()
     try:
-        snapshot = yahoo_provider(symbol)
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("scanner.yahoo.failed symbol=%s err=%s", symbol, exc)
-    return EtfInputs(
-        aum=None,  # Yahoo doesn't expose AUM on this endpoint.
-        expense_ratio=None,
-        return_3m=None,
-        return_1y=None,
-        volatility_30d=None,
-        tracking_error=None,
+        payload = resp.json()
+    except ValueError:
+        return pd.DataFrame()
+    res = payload.get("chart", {}).get("result") or []
+    if not res:
+        return pd.DataFrame()
+    r0 = res[0]
+    ts = r0.get("timestamp") or []
+    indicators = r0.get("indicators", {}) or {}
+    quote = (indicators.get("quote") or [{}])[0]
+    adjclose = (indicators.get("adjclose") or [{}])[0].get("adjclose") or []
+    if not ts:
+        return pd.DataFrame()
+    closes = quote.get("close") or adjclose
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    volumes = quote.get("volume") or []
+    if not closes:
+        closes = adjclose
+    df = pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": volumes,
+        },
+        index=pd.to_datetime(ts, unit="s", utc=True).tz_convert(None),
     )
-
-
-def build_crypto_inputs(symbol: str, *, yahoo_provider=fetch_ratio_snapshot) -> CryptoInputs:
-    snapshot = None
-    try:
-        snapshot = yahoo_provider(symbol.replace("COIN:", ""))
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("scanner.yahoo.failed symbol=%s err=%s", symbol, exc)
-    return CryptoInputs(
-        return_3m=None,
-        return_1y=None,
-        volatility_30d=None,
-        max_drawdown=None,
-        market_cap_rank=None,
-        developer_activity_score=None,
-    )
+    df = df.dropna(subset=["close"]).astype(float)
+    return df
 
 
 # ---------------------------------------------------------------------------
-# Scanner entry point
+# Fundamentals aggregation.
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class ScanResult:
-    snapshots: List[ResearchScore] = field(default_factory=list)
+class EquityFundamentalsBundle:
+    inputs: EquityInputs
+    observations: List[FundamentalObservation]
+    has_sufficient_history: bool
+    latest_period_end: Optional[datetime]
+    metrics_as_of: Optional[datetime]
+
+
+def fetch_equity_fundamentals(
+    ticker: str,
+    *,
+    yahoo_history: Optional[pd.DataFrame] = None,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> EquityFundamentalsBundle:
+    """Fetch SEC companyfacts + Yahoo ratios, build EquityInputs.
+
+    Handles missing data explicitly: missing ratios / metrics surface
+    as ``None``. Recent YoY comparison requires both current and prior
+    period with matching unit / scale.
+    """
+    observations: List[FundamentalObservation] = []
+    inputs = EquityInputs()
+    latest_period_end: Optional[datetime] = None
+    metrics_as_of: Optional[datetime] = None
+
+    cik = resolve_cik(ticker, user_agent=user_agent)
+    if not cik:
+        LOG.debug("equity.fundamentals.no_cik ticker=%s", ticker)
+    else:
+        try:
+            facts = fetch_all_metrics(cik, user_agent=user_agent)
+        except (SecEdgarError, SecEdgarRateLimited) as exc:
+            LOG.warning("equity.fundamentals.sec_failed ticker=%s err=%s", ticker, exc)
+            facts = {}
+
+        concept_map = {
+            "revenue": "Revenues",
+            "net_income": "NetIncomeLoss",
+            "operating_income": "OperatingIncomeLoss",
+            "gross_profit": "GrossProfit",
+            "stockholders_equity": "StockholdersEquity",
+            "total_assets": "Assets",
+            "total_liabilities": "Liabilities",
+            "long_term_debt": "LongTermDebtNoncurrent",
+            "operating_cash_flow": "NetCashProvidedByUsedInOperatingActivities",
+            "capital_expenditures": "PaymentsToAcquirePropertyPlantAndEquipment",
+            "shares_outstanding": "CommonStockSharesOutstanding",
+        }
+        for key, concept in concept_map.items():
+            rows = facts.get(concept, [])
+            if not rows:
+                continue
+            latest = rows[-1]
+            inputs_attr_map = {
+                "revenue": "revenue",
+                "net_income": "net_income",
+                "operating_income": "operating_income",
+                "gross_profit": "gross_profit",
+                "stockholders_equity": "stockholders_equity",
+                "total_assets": "total_assets",
+                "total_liabilities": "total_liabilities",
+                "long_term_debt": "long_term_debt",
+                "operating_cash_flow": "operating_cash_flow",
+                "capital_expenditures": "capital_expenditures",
+            }
+            target = inputs_attr_map.get(key)
+            if not target:
+                continue
+            # Store raw inputs as a record of what we saw
+            setattr(inputs, target, latest.value)
+            observations.append(
+                FundamentalObservation(
+                    metric=concept,
+                    value=latest.value,
+                    unit=latest.unit,
+                    scale=latest.scale,
+                    period_end=latest.period_end,
+                    period_type=latest.period_type,
+                    fiscal_year=latest.fiscal_year,
+                    fiscal_period=latest.fiscal_period,
+                    frame=latest.frame,
+                    accession=latest.accession,
+                    filed_at=latest.filed_at,
+                    source_url=latest.source_url,
+                )
+            )
+            if latest_period_end is None or latest.period_end > latest_period_end:
+                latest_period_end = latest.period_end
+            if metrics_as_of is None or latest.filed_at > metrics_as_of:
+                metrics_as_of = latest.filed_at
+
+        # YoY for income / revenue / FCF.
+        def _yoy(metric_name: str, attr_name: str) -> None:
+            rows = facts.get(metric_name, [])
+            if not rows:
+                return
+            latest = rows[-1]
+            prior = prior_year_period(latest, rows)
+            yoy = compute_yoy(latest, prior)
+            if yoy is not None:
+                setattr(inputs, attr_name, yoy)
+
+        _yoy("Revenues", "revenue_yoy")
+        _yoy("NetIncomeLoss", "earnings_yoy")
+        # FCF YoY requires FCF in current + prior year at matching units.
+        rev_now = facts.get("NetCashProvidedByUsedInOperatingActivities", [])
+        capex_now = facts.get("PaymentsToAcquirePropertyPlantAndEquipment", [])
+        # Need to find matching prior period: pair current + prior by
+        # period_end & period_type.
+        if rev_now and capex_now:
+            latest_rev = rev_now[-1]
+            prior_rev = prior_year_period(latest_rev, rev_now)
+            latest_capex = None
+            for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit:
+                    latest_capex = cand
+                    break
+            if prior_rev:
+                for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == prior_rev.period_end and cand.unit == prior_rev.unit:
+                        prior_capex = cand
+                        break
+            else:
+                prior_capex = None
+            if latest_capex and prior_capex:
+                cur_fcf = compute_fcf(latest_rev, latest_capex)
+                prior_fcf = compute_fcf(prior_rev, prior_capex)
+                if cur_fcf is not None and prior_fcf is not None and prior_fcf != 0:
+                    inputs.fcf_yoy = (cur_fcf - prior_fcf) / abs(prior_fcf)
+
+        # Margins & ROE require both numerator and denominator at the
+        # same period_end with matching unit/scale.
+        rev = facts.get("Revenues", [])
+        gp = facts.get("GrossProfit", [])
+        opi = facts.get("OperatingIncomeLoss", [])
+        ni = facts.get("NetIncomeLoss", [])
+        eq = facts.get("StockholdersEquity", [])
+
+        if rev and gp:
+            latest_rev = rev[-1]
+            latest_gp = None
+            for cand in sorted(gp, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
+                    latest_gp = cand
+                    break
+            if latest_gp:
+                gm = compute_gross_margin(latest_gp, latest_rev)
+                if gm is not None:
+                    inputs.gross_margin = gm
+
+        if rev and opi:
+            latest_rev = rev[-1]
+            latest_opi = None
+            for cand in sorted(opi, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
+                    latest_opi = cand
+                    break
+            if latest_opi:
+                om = compute_operating_margin(latest_opi, latest_rev)
+                if om is not None:
+                    inputs.operating_margin = om
+
+        if ni and eq:
+            latest_ni = ni[-1]
+            latest_eq = None
+            for cand in sorted(eq, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                if cand.period_end == latest_ni.period_end and cand.unit == latest_ni.unit and cand.scale == latest_ni.scale:
+                    latest_eq = cand
+                    break
+            if latest_eq:
+                re_ = compute_roe(latest_ni, latest_eq)
+                if re_ is not None:
+                    inputs.roe = re_
+
+        # Debt-to-equity: long-term debt non-current vs equity at the
+        # same period (also balances, so accept both Q-end and FY-end).
+        debt = facts.get("LongTermDebtNoncurrent", [])
+        if debt and eq:
+            latest_eq = eq[-1]
+            latest_debt = None
+            for cand in sorted(debt, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                if cand.period_end == latest_eq.period_end and cand.unit == latest_eq.unit and cand.scale == latest_eq.scale:
+                    latest_debt = cand
+                    break
+            if latest_debt:
+                de = compute_debt_to_equity(latest_debt, latest_eq)
+                if de is not None:
+                    inputs.debt_to_equity = de
+
+        # FCF availability flag (only set True when FCF is positive
+        # in matching units / scale). We do NOT fabricate FCF.
+        if rev_now and capex_now:
+            latest_rev = rev_now[-1]
+            for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
+                    fcf = compute_fcf(latest_rev, cand)
+                    if fcf is not None:
+                        inputs.free_cash_flow = fcf
+                        if fcf > 0:
+                            inputs.free_cash_flow = fcf
+                    break
+
+    # Yahoo ratios
+    snapshot = None
+    try:
+        snapshot = fetch_ratio_snapshot(ticker)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("equity.fundamentals.yahoo_failed ticker=%s err=%s", ticker, exc)
+    if snapshot:
+        if snapshot.trailing_pe is not None and snapshot.trailing_pe > 0:
+            inputs.trailing_pe = snapshot.trailing_pe
+        if snapshot.price_to_book is not None and snapshot.price_to_book > 0:
+            inputs.price_to_book = snapshot.price_to_book
+        if snapshot.price_to_sales_trailing_12m is not None and snapshot.price_to_sales_trailing_12m > 0:
+            inputs.price_to_sales = snapshot.price_to_sales_trailing_12m
+        if (
+            snapshot.earnings_per_share_trailing_12m is not None
+            and snapshot.price is not None
+            and snapshot.price > 0
+        ):
+            inputs.earnings_yield = (
+                snapshot.earnings_per_share_trailing_12m / snapshot.price
+            )
+        # Stock price / market-cap / quote-timestamp are useful for the
+        # dashboard's freshness display.
+        # The bundle keeps them in the raw_inputs dict via to_dict()
+        # below; we don't need to push them onto EquityInputs.
+        if snapshot.quote_timestamp:
+            metrics_as_of = max(
+                metrics_as_of or snapshot.quote_timestamp,
+                snapshot.quote_timestamp,
+            )
+
+    inputs.metrics_as_of = metrics_as_of
+    inputs.fundamentals = observations
+
+    # Determine whether SEC gave us enough history to consider
+    # fundamentals reasonably current.
+    has_sufficient_history = False
+    if latest_period_end is not None:
+        age_days = (datetime.now(timezone.utc) - latest_period_end).days
+        if age_days <= EQUITY_MANDATORY["max_stale_days_fundamentals"]:
+            has_sufficient_history = True
+    # Valuation uses snapshot.quote_timestamp as the freshness gate.
+    if snapshot and snapshot.quote_timestamp:
+        age_days = (
+            datetime.now(timezone.utc) - snapshot.quote_timestamp
+        ).days
+        if age_days > EQUITY_MANDATORY["max_stale_days_valuation"]:
+            inputs.trailing_pe = None
+            inputs.price_to_book = None
+            inputs.price_to_sales = None
+            inputs.earnings_yield = None
+
+    return EquityFundamentalsBundle(
+        inputs=inputs,
+        observations=observations,
+        has_sufficient_history=has_sufficient_history,
+        latest_period_end=latest_period_end,
+        metrics_as_of=metrics_as_of,
+    )
+
+
+def fetch_etf_fundamentals(
+    symbol: str,
+    *,
+    yahoo_history: Optional[pd.DataFrame] = None,
+) -> EtfInputs:
+    """ETF metrics (expense ratio, AUM) are only available from Yahoo.
+    We surface what Yahoo provides; missing fields stay ``None``.
+    """
+    inputs = EtfInputs()
+    metrics_as_of = None
+    try:
+        snapshot = fetch_ratio_snapshot(symbol)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("etf.fundamentals.yahoo_failed symbol=%s err=%s", symbol, exc)
+        snapshot = None
+    if snapshot:
+        inputs.expense_ratio = None  # Yahoo chart endpoint does not
+        # publish ETF expense ratio or AUM; we leave both ``None`` and
+        # the scanner's mandatory check excludes ETFs without them.
+        metrics_as_of = snapshot.quote_timestamp
+    inputs.metrics_as_of = metrics_as_of
+    return inputs
+
+
+def fetch_crypto_fundamentals(
+    symbol: str,
+    *,
+    yahoo_history: Optional[pd.DataFrame] = None,
+) -> CryptoInputs:
+    """Crypto inputs from CoinGecko /coins/{id} + Yahoo.
+
+    CoinGecko is free but rate-limited and caps historical at 365
+    days. We use Yahoo for daily history and rely on CoinGecko for
+    current price + market_cap_rank + total_volume.
+    """
+    inputs = CryptoInputs()
+    metrics_as_of: Optional[datetime] = None
+    cg_id = coingecko_id_for(symbol)
+    try:
+        import requests as _requests
+
+        resp = _requests.get(
+            f"https://api.coingecko.com/api/v3/coins/{cg_id}",
+            params={"localization": "false", "tickers": "false", "community_data": "false", "developer_data": "false"},
+            timeout=15.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            market_cap_rank = data.get("market_cap_rank")
+            if isinstance(market_cap_rank, int):
+                inputs.market_cap_rank = market_cap_rank
+            last_updated = data.get("last_updated")
+            if isinstance(last_updated, str) and last_updated:
+                try:
+                    metrics_as_of = datetime.fromisoformat(
+                        last_updated.replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    metrics_as_of = None
+            # developer_activity_score is intentionally None until we
+            # plug in a real provider; missing values never become zero.
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("crypto.fundamentals.coingecko_failed symbol=%s err=%s", symbol, exc)
+    inputs.metrics_as_of = metrics_as_of
+    return inputs
+
+
+# ---------------------------------------------------------------------------
+# Build scoring inputs from fundamentals + indicators.
+# ---------------------------------------------------------------------------
+
+
+def build_equity_inputs(
+    *,
+    fundamentals: EquityFundamentalsBundle,
+    indicators: Optional[IndicatorSet] = None,
+) -> EquityInputs:
+    """Merge the fundamental and technical sub-score inputs.
+
+    Indicators provide the momentum / risk sub-scores (returns,
+    volatility, drawdown, RSI). The metrics_as_of on the inputs is the
+    most-recent timestamp across both sources.
+    """
+    inputs = fundamentals.inputs
+    if indicators is not None and inputs.metrics_as_of is None:
+        inputs.metrics_as_of = indicators.computed_at
+    elif indicators is not None:
+        # Use the most-recent timestamp across both.
+        if (
+            inputs.metrics_as_of is None
+            or indicators.computed_at > inputs.metrics_as_of
+        ):
+            inputs.metrics_as_of = indicators.computed_at
+
+    if indicators is not None:
+        inputs.return_3m = indicators.return_3m
+        inputs.return_1y = indicators.return_1y
+        inputs.rsi_14 = indicators.rsi_14
+        inputs.volatility_30d = indicators.volatility_30d
+        inputs.max_drawdown = indicators.max_drawdown
+        inputs.beta = None  # Beta not available from Yahoo chart endpoint.
+
+    return inputs
+
+
+# ---------------------------------------------------------------------------
+# Scanner service.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ScanError:
+    symbol: str
+    reason: str
+
+
+@dataclass
+class ScanReport:
+    job_id: str
+    started_at: datetime
+    finished_at: Optional[datetime] = None
+    universe_kind: str = ""
+    universe_size: int = 0
     scanned: int = 0
     skipped: int = 0
+    persisted: int = 0
+    actionable: int = 0
+    skipped_detail: List[ScanError] = field(default_factory=list)
+    snapshots: List[Dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
+            "job_id": self.job_id,
+            "started_at": self.started_at.isoformat(),
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "universe_kind": self.universe_kind,
+            "universe_size": self.universe_size,
             "scanned": self.scanned,
             "skipped": self.skipped,
-            "snapshots": [s.to_dict() for s in self.snapshots],
+            "persisted": self.persisted,
+            "actionable": self.actionable,
+            "skipped_detail": [
+                {"symbol": e.symbol, "reason": e.reason}
+                for e in self.skipped_detail
+            ],
+            "snapshots": list(self.snapshots),
         }
+
+
+def _new_job_id() -> str:
+    return hashlib.sha1(
+        f"{datetime.now(timezone.utc).isoformat()}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _ensure_yahoo_history(
+    symbol: str, asset_kind: str, required_bars: int
+) -> Optional[pd.DataFrame]:
+    """Fetch daily history from Yahoo, repeating with longer ranges if
+    needed to satisfy the requested minimum bar count.
+
+    Equity / ETF default 5y; crypto default max (~2y on Yahoo). We do
+    not fabricate bars - if Yahoo returns nothing, we propagate
+    ``None`` so the scanner can report insufficient data.
+    """
+    df = fetch_yahoo_history(symbol, asset_kind=asset_kind)
+    if len(df) >= required_bars:
+        return df
+    # Try a longer range (already used max for crypto; equity/ETF try
+    # 10y for further backfill).
+    if asset_kind == "crypto":
+        return df if len(df) > 0 else None
+    df_long = fetch_yahoo_history(symbol, asset_kind=asset_kind, range_override="10y")
+    return df_long if len(df_long) > 0 else (df if len(df) > 0 else None)
+
+
+def scan_one(
+    symbol: str,
+    asset_kind: str,
+    *,
+    job_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+    user_agent: str = DEFAULT_USER_AGENT,
+    min_history_bars: int = 250,
+) -> Tuple[Optional[ResearchScore], Optional[ScanError], List[FundamentalObservation]]:
+    """Score a single symbol. Returns (score, error, observations).
+
+    score is None when the symbol failed. error is populated when the
+    symbol was skipped.
+    """
+    now = now or datetime.now(timezone.utc)
+    sym = symbol.strip().upper()
+    job_id = job_id or _new_job_id()
+
+    # 1. Historical price data.
+    df = _ensure_yahoo_history(sym, asset_kind, required_bars=min_history_bars)
+    if df is None or len(df) < min_history_bars:
+        # Crypto case may have less history; allow a smaller window.
+        crypto_min = 90 if asset_kind == "crypto" else min_history_bars
+        if asset_kind == "crypto" and df is not None and len(df) >= crypto_min:
+            pass
+        else:
+            return None, ScanError(
+                sym,
+                f"insufficient price history: {len(df) if df is not None else 0} bars; need {min_history_bars if asset_kind != 'crypto' else crypto_min}",
+            ), []
+
+    indicators: Optional[IndicatorSet] = None
+    if df is not None and len(df) > 0:
+        indicators = compute_indicators(sym, df)
+
+    # 2. Fundamentals + scoring inputs.
+    if asset_kind == "stock":
+        fundamentals = fetch_equity_fundamentals(sym, yahoo_history=df, user_agent=user_agent)
+        inputs = build_equity_inputs(fundamentals=fundamentals, indicators=indicators)
+        observations = fundamentals.observations
+        score = score_equity(sym, inputs, now=now)
+    elif asset_kind == "etf":
+        fundamentals = fetch_etf_fundamentals(sym, yahoo_history=df)
+        inputs = fundamentals
+        inputs.metrics_as_of = (
+            indicators.computed_at if indicators else fundamentals.metrics_as_of
+        )
+        if indicators is not None:
+            inputs.return_3m = indicators.return_3m
+            inputs.return_1y = indicators.return_1y
+            inputs.volatility_30d = indicators.volatility_30d
+        observations = []
+        score = score_etf(sym, inputs, now=now)
+    elif asset_kind == "crypto":
+        fundamentals = fetch_crypto_fundamentals(sym, yahoo_history=df)
+        inputs = fundamentals
+        if indicators is not None:
+            inputs.return_3m = indicators.return_3m
+            inputs.return_1y = indicators.return_1y
+            inputs.volatility_30d = indicators.volatility_30d
+            inputs.max_drawdown = indicators.max_drawdown
+        observations = []
+        score = score_crypto(sym, inputs, now=now)
+    else:
+        return None, ScanError(sym, f"unknown asset_kind '{asset_kind}'"), []
+
+    # 3. Persist.
+    try:
+        snap = db.record_research_snapshot(score=score)
+    except Exception as exc:  # noqa: BLE001
+        return None, ScanError(sym, f"persist_failed: {exc}"), observations
+
+    return score, None, observations
 
 
 def scan_universe(
     symbols: Iterable[str],
     *,
     asset_kind: str,
-    sec_provider=None,
-    yahoo_provider=fetch_ratio_snapshot,
-    technical_dfs: Optional[Dict[str, pd.DataFrame]] = None,
-) -> ScanResult:
-    """Score every ticker in ``symbols`` for the given ``asset_kind``.
+    job_id: Optional[str] = None,
+    min_history_bars: int = 250,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> ScanReport:
+    job_id = job_id or _new_job_id()
+    symbols_list = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+    report = ScanReport(
+        job_id=job_id,
+        started_at=datetime.now(timezone.utc),
+        universe_kind=asset_kind,
+        universe_size=len(symbols_list),
+    )
 
-    ``technical_dfs`` maps symbol -> price history DataFrame (from the
-    cache) so the scanner can compute technicals. Missing keys are
-    skipped silently.
-    """
-    technical_dfs = technical_dfs or {}
-    result = ScanResult()
-    for symbol in symbols:
-        result.scanned += 1
-        try:
-            if asset_kind == "stock":
-                inputs, _fundamentals = build_equity_inputs(
-                    symbol, sec_provider=sec_provider, yahoo_provider=yahoo_provider
-                )
-                df = technical_dfs.get(symbol)
-                if df is not None and not df.empty:
-                    indicators = compute_indicators(symbol, df)
-                    inputs = EquityInputs(
-                        trailing_pe=inputs.trailing_pe,
-                        price_to_book=inputs.price_to_book,
-                        price_to_sales=inputs.price_to_sales,
-                        earnings_yield=inputs.earnings_yield,
-                        gross_margin=inputs.gross_margin,
-                        operating_margin=inputs.operating_margin,
-                        roe=inputs.roe,
-                        debt_to_equity=inputs.debt_to_equity,
-                        free_cash_flow_positive=inputs.free_cash_flow_positive,
-                        revenue_yoy=inputs.revenue_yoy,
-                        earnings_yoy=inputs.earnings_yoy,
-                        fcf_yoy=inputs.fcf_yoy,
-                        return_3m=_yoy_pct(indicators.return_3m),
-                        return_1y=_yoy_pct(indicators.return_1y),
-                        rsi_14=indicators.rsi_14,
-                        volatility_30d=indicators.volatility_30d,
-                        max_drawdown=indicators.max_drawdown,
-                        beta=None,
-                    )
-                score = score_equity(symbol, inputs)
-            elif asset_kind == "etf":
-                inputs = build_etf_inputs(symbol, yahoo_provider=yahoo_provider)
-                df = technical_dfs.get(symbol)
-                if df is not None and not df.empty:
-                    indicators = compute_indicators(symbol, df)
-                    inputs = EtfInputs(
-                        aum=inputs.aum,
-                        expense_ratio=inputs.expense_ratio,
-                        return_3m=_yoy_pct(indicators.return_3m),
-                        return_1y=_yoy_pct(indicators.return_1y),
-                        volatility_30d=indicators.volatility_30d,
-                        tracking_error=inputs.tracking_error,
-                    )
-                score = score_etf(symbol, inputs)
-            elif asset_kind == "crypto":
-                inputs = build_crypto_inputs(symbol, yahoo_provider=yahoo_provider)
-                df = technical_dfs.get(symbol)
-                if df is not None and not df.empty:
-                    indicators = compute_indicators(symbol, df)
-                    inputs = CryptoInputs(
-                        return_3m=_yoy_pct(indicators.return_3m),
-                        return_1y=_yoy_pct(indicators.return_1y),
-                        volatility_30d=indicators.volatility_30d,
-                        max_drawdown=indicators.max_drawdown,
-                        market_cap_rank=inputs.market_cap_rank,
-                        developer_activity_score=inputs.developer_activity_score,
-                    )
-                score = score_crypto(symbol, inputs)
-            else:
-                LOG.warning("scanner.unknown_kind kind=%s", asset_kind)
-                result.skipped += 1
-                continue
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("scanner.failed symbol=%s kind=%s err=%s", symbol, asset_kind, exc)
-            result.skipped += 1
+    for sym in symbols_list:
+        report.scanned += 1
+        score, err, _ = scan_one(
+            sym,
+            asset_kind,
+            job_id=job_id,
+            min_history_bars=min_history_bars,
+            user_agent=user_agent,
+        )
+        if err is not None:
+            report.skipped += 1
+            report.skipped_detail.append(err)
             continue
-        result.snapshots.append(score)
-        # Persist versioned snapshot.
-        try:
-            db.record_research_snapshot(
-                symbol=score.symbol,
-                asset_kind=score.asset_kind,
-                model_id=score.model_id,
-                scoring_model_version=score.model_id.split("-")[-1],
-                overall_score=score.overall_score,
-                valuation_score=score.valuation_score,
-                quality_score=score.quality_score,
-                growth_score=score.growth_score,
-                momentum_score=score.momentum_score,
-                risk_score=score.risk_score,
-                data_completeness=score.data_completeness,
-                rationale=score.rationale,
-                risks=score.risks,
-                positives=score.positives,
-                negatives=score.negatives,
-                is_complete=score.is_complete,
-            )
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("scanner.persist_failed symbol=%s err=%s", symbol, exc)
-    return result
+        if score is None:
+            report.skipped += 1
+            report.skipped_detail.append(ScanError(sym, "score_unavailable"))
+            continue
+        report.persisted += 1
+        if score.is_actionable:
+            report.actionable += 1
+        report.snapshots.append(score.to_dict())
 
-
-def _yoy_pct(value) -> Optional[float]:
-    """``IndicatorSet`` already returns percent values; pass through."""
-    return _safe_float(value)
+    report.finished_at = datetime.now(timezone.utc)
+    return report
 
 
 def top_opportunities(
-    *, asset_kind: str, model_id: str, limit: int = 25
+    *,
+    asset_kind: str,
+    model_id: str,
+    limit: int = 25,
 ) -> List[ResearchScore]:
-    """Return the highest-scoring snapshots for an asset kind."""
-    rows = db.top_research_snapshots(model_id=model_id, asset_kind=asset_kind, limit=limit)
-    out: List[ResearchScore] = []
-    for r in rows:
-        import json as _json
-
-        out.append(
-            ResearchScore(
-                symbol=r.symbol,
-                asset_kind=r.asset_kind,
-                model_id=r.model_id,
-                overall_score=r.overall_score,
-                valuation_score=r.valuation_score,
-                quality_score=r.quality_score,
-                growth_score=r.growth_score,
-                momentum_score=r.momentum_score,
-                risk_score=r.risk_score,
-                data_completeness=r.data_completeness,
-                rationale=_safe_json(r.rationale_json),
-                positives=list(_safe_json(r.positives_json).keys()) if isinstance(_safe_json(r.positives_json), dict) else _safe_json(r.positives_json) or [],
-                negatives=list(_safe_json(r.negatives_json).keys()) if isinstance(_safe_json(r.negatives_json), dict) else _safe_json(r.negatives_json) or [],
-                risks=_safe_json(r.risks_json) or [],
-                is_complete=r.is_complete,
-            )
+    """Return actionable, non-stale snapshots in score-descending order."""
+    snaps = db.top_research_snapshots(
+        model_id=model_id,
+        asset_kind=asset_kind,
+        actionable_only=True,
+        exclude_stale=True,
+        limit=limit,
+    )
+    return [
+        ResearchScore(
+            symbol=s.symbol,
+            asset_kind=s.asset_kind,
+            model_id=s.model_id,
+            model_version=s.scoring_model_version,
+            model_score=s.overall_score,
+            valuation_score=s.valuation_score,
+            quality_score=s.quality_score,
+            growth_score=s.growth_score,
+            momentum_score=s.momentum_score,
+            risk_score=s.risk_score,
+            data_completeness=s.data_completeness,
+            category_coverage=s.category_coverage,
+            required_evidence_met=s.required_evidence_met,
+            is_stale=s.is_stale,
+            is_actionable=s.is_actionable,
+            rationale=s.rationale,
+            positives=s.positives,
+            negatives=s.negatives,
+            risks=s.risks,
+            missing_metrics=s.missing_metrics,
+            metrics_as_of=s.metrics_as_of,
+            data_freshness_days=s.data_freshness_days,
+            raw_inputs=s.raw_inputs,
         )
-    return out
-
-
-def _safe_json(s: str):
-    import json as _json
-
-    if not s:
-        return {}
-    try:
-        return _json.loads(s)
-    except ValueError:
-        return {}
+        for s in snaps
+    ]
 
 
 __all__ = [
     "DEFAULT_CRYPTO_UNIVERSE",
     "DEFAULT_EQUITY_UNIVERSE",
     "DEFAULT_ETF_UNIVERSE",
-    "CRYPTO_MODEL_VERSION",
     "EQUITY_MODEL_VERSION",
     "ETF_MODEL_VERSION",
-    "ScanResult",
-    "build_crypto_inputs",
+    "CRYPTO_MODEL_VERSION",
+    "EquityFundamentalsBundle",
+    "ScanError",
+    "ScanReport",
     "build_equity_inputs",
-    "build_etf_inputs",
+    "coingecko_id_for",
+    "fetch_crypto_fundamentals",
+    "fetch_equity_fundamentals",
+    "fetch_etf_fundamentals",
+    "fetch_yahoo_history",
+    "scan_one",
     "scan_universe",
     "top_opportunities",
+    "yahoo_symbol_for",
 ]

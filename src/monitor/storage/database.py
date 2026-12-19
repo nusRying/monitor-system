@@ -183,6 +183,11 @@ def migrate(db_path: Path) -> None:
                  without relying on rule.armed state.
       v5 -> v6  Add Phase 3 research tables: fundamental_snapshots,
                  research_snapshots, news_items, research_reports.
+      v6 -> v7  Widen research_snapshots with category_coverage,
+                 required_evidence_met, is_stale, is_actionable,
+                 missing_metrics_json, raw_inputs_json,
+                 indicator_metrics_json, sources_json, metrics_as_of,
+                 data_freshness_days.
     """
     if not db_path.exists():
         raw = sqlite3.connect(str(db_path))
@@ -260,6 +265,10 @@ def migrate(db_path: Path) -> None:
         if version < 6:
             LOG.info("migration.v6 from=%s", version)
             _apply_v5_to_v6(raw, existing)
+        # -------- v6 -> v7 --------
+        if version < 7:
+            LOG.info("migration.v7 from=%s", version)
+            _apply_v6_to_v7(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -519,6 +528,35 @@ def _apply_v4_to_v5(raw, existing: set) -> None:
         )
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','5')"
+    )
+
+
+def _apply_v6_to_v7(raw, existing: set) -> None:
+    """Widen research_snapshots with evidence + provenance columns."""
+    if "research_snapshots" not in existing:
+        # Fresh DB will create the full table via Base.metadata.create_all().
+        raw.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','7')"
+        )
+        return
+    rs_cols = _list_columns(raw, "research_snapshots")
+    additions = {
+        "category_coverage_json": "TEXT DEFAULT '{}' NOT NULL",
+        "required_evidence_met": "BOOLEAN DEFAULT 0 NOT NULL",
+        "is_stale": "BOOLEAN DEFAULT 0 NOT NULL",
+        "is_actionable": "BOOLEAN DEFAULT 0 NOT NULL",
+        "missing_metrics_json": "TEXT DEFAULT '[]' NOT NULL",
+        "raw_inputs_json": "TEXT DEFAULT '{}' NOT NULL",
+        "indicator_metrics_json": "TEXT DEFAULT '{}' NOT NULL",
+        "sources_json": "TEXT DEFAULT '[]' NOT NULL",
+        "metrics_as_of": "DATETIME",
+        "data_freshness_days": "INTEGER",
+    }
+    for col, ddl in additions.items():
+        if col not in rs_cols:
+            raw.execute(f"ALTER TABLE research_snapshots ADD COLUMN {col} {ddl}")
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','7')"
     )
 
 
@@ -1468,54 +1506,75 @@ def latest_fundamentals(
 
 def record_research_snapshot(
     *,
-    symbol: str,
-    asset_kind: str,
-    model_id: str,
-    scoring_model_version: str,
-    overall_score: float,
-    valuation_score: float,
-    quality_score: float,
-    growth_score: float,
-    momentum_score: float,
-    risk_score: float,
-    data_completeness: float,
-    rationale: dict,
-    risks: dict,
-    positives: dict,
-    negatives: dict,
-    is_complete: bool = True,
+    score,  # monitor.research.models.scoring.ResearchScore
+    raw_inputs: Optional[dict] = None,
+    indicator_metrics: Optional[dict] = None,
+    sources: Optional[list] = None,
 ) -> "ResearchSnapshot":
+    """Persist a single research snapshot.
+
+    Historical snapshots are immutable: each call writes a fresh row
+    with a new ``captured_at`` timestamp; the unique constraint on
+    ``(symbol, model_id, captured_at)`` makes that explicit.
+    """
     import json
 
-    sym = symbol.upper()
+    snap = ResearchSnapshot(
+        symbol=score.symbol.upper(),
+        asset_kind=score.asset_kind,
+        model_id=score.model_id,
+        scoring_model_version=score.model_version,
+        overall_score=score.model_score,
+        valuation_score=score.valuation_score,
+        quality_score=score.quality_score,
+        growth_score=score.growth_score,
+        momentum_score=score.momentum_score,
+        risk_score=score.risk_score,
+        data_completeness=score.data_completeness,
+        category_coverage_json=json.dumps(score.category_coverage, default=str),
+        required_evidence_met=bool(score.required_evidence_met),
+        is_stale=bool(score.is_stale),
+        is_actionable=bool(score.is_actionable),
+        rationale_json=json.dumps(score.rationale, default=str),
+        risks_json=json.dumps(score.risks, default=str),
+        positives_json=json.dumps(score.positives, default=str),
+        negatives_json=json.dumps(score.negatives, default=str),
+        missing_metrics_json=json.dumps(score.missing_metrics, default=str),
+        is_complete=bool(score.is_actionable),
+        raw_inputs_json=json.dumps(raw_inputs or score.raw_inputs or {}, default=str),
+        indicator_metrics_json=json.dumps(indicator_metrics or {}, default=str),
+        sources_json=json.dumps(sources or [], default=str),
+        metrics_as_of=score.metrics_as_of,
+        data_freshness_days=score.data_freshness_days,
+    )
     with session_scope() as s:
-        snap = ResearchSnapshot(
-            symbol=sym,
-            asset_kind=asset_kind,
-            model_id=model_id,
-            scoring_model_version=scoring_model_version,
-            overall_score=overall_score,
-            valuation_score=valuation_score,
-            quality_score=quality_score,
-            growth_score=growth_score,
-            momentum_score=momentum_score,
-            risk_score=risk_score,
-            data_completeness=data_completeness,
-            rationale_json=json.dumps(rationale, default=str),
-            risks_json=json.dumps(risks, default=str),
-            positives_json=json.dumps(positives, default=str),
-            negatives_json=json.dumps(negatives, default=str),
-            is_complete=is_complete,
-        )
         s.add(snap)
         s.flush()
         s.refresh(snap)
-        return snap
+    return snap
 
 
 def latest_research_snapshot(symbol: str, *, model_id: str) -> Optional["ResearchSnapshot"]:
+    """Return the most-recent ``is_complete`` (actionable) snapshot for
+    ``symbol`` under ``model_id``. Returns the latest row regardless of
+    ``is_actionable`` if no actionable one exists, so callers can
+    diagnose the gap.
+    """
     sym = symbol.upper()
     with session_scope() as s:
+        snap = s.execute(
+            select(ResearchSnapshot)
+            .where(
+                ResearchSnapshot.symbol == sym,
+                ResearchSnapshot.model_id == model_id,
+                ResearchSnapshot.is_actionable.is_(True),
+            )
+            .order_by(ResearchSnapshot.captured_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if snap is not None:
+            return snap
+        # Fallback to the most recent even if it failed the gate.
         return s.execute(
             select(ResearchSnapshot)
             .where(
@@ -1528,8 +1587,19 @@ def latest_research_snapshot(symbol: str, *, model_id: str) -> Optional["Researc
 
 
 def top_research_snapshots(
-    *, model_id: str, asset_kind: Optional[str] = None, limit: int = 25
+    *,
+    model_id: str,
+    asset_kind: Optional[str] = None,
+    actionable_only: bool = True,
+    exclude_stale: bool = True,
+    limit: int = 25,
 ) -> List["ResearchSnapshot"]:
+    """Return the highest-scoring snapshots.
+
+    By default we restrict to actionable, non-stale snapshots so the
+    opportunity table shows only candidates with sufficient evidence.
+    Pass ``actionable_only=False`` to inspect the raw scoring table.
+    """
     with session_scope() as s:
         stmt = (
             select(ResearchSnapshot)
@@ -1539,6 +1609,10 @@ def top_research_snapshots(
         )
         if asset_kind:
             stmt = stmt.where(ResearchSnapshot.asset_kind == asset_kind)
+        if actionable_only:
+            stmt = stmt.where(ResearchSnapshot.is_actionable.is_(True))
+        if exclude_stale:
+            stmt = stmt.where(ResearchSnapshot.is_stale.is_(False))
         return list(s.execute(stmt).scalars())
 
 

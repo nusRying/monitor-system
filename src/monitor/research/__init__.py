@@ -1,47 +1,91 @@
-"""Investment research and opportunity discovery module.
+"""Investment research and opportunity discovery module (Phase 3B).
 
-Phase 3 adds three independent layers on top of the existing price
-monitor:
+The package is organised as:
 
-- ``providers.sec_edgar`` - SEC EDGAR fundamentals (free, public XBRL).
-- ``providers.yahoo_ratios`` - Yahoo Finance ratios and metadata.
-- ``technical.indicators`` - deterministic technical indicators.
-- ``models.scoring`` - equity / ETF / crypto scoring models.
-- ``models.scanner`` - universe scan and persistence.
-- ``news`` - SEC filings + Hacker News ingestion.
-- ``reports`` - daily/weekly Markdown reports.
+- ``models.scoring``     - three independent scoring models
+  (equity / etf / crypto) with documented starting weights.
+- ``models.scanner``     - the production research service used by
+  both the dashboard ``/api/research/scan`` endpoint and the
+  persistent research scheduler.
+- ``providers.sec_edgar`` - ticker -> CIK + companyfacts API + ratio
+  derivations + dedup + fiscal-period matching.
+- ``providers.yahoo_ratios`` - Yahoo Finance ratios / quote snapshot.
+- ``technical.indicators` - SMA / EMA / RSI / MACD / returns /
+  volatility / drawdown / 52w / support-resistance.
+- ``news.sec_atom`` / ``news.hackernews`` - SEC filings feed and HN
+  search; dedup via ``news_items.fingerprint``.
+- ``reports`` - daily / weekly Markdown reports for the Telegram
+  dispatcher.
 """
 
-from monitor.research.models.scanner import (
-    DEFAULT_CRYPTO_UNIVERSE,
-    DEFAULT_EQUITY_UNIVERSE,
-    DEFAULT_ETF_UNIVERSE,
-    ScanResult,
-    scan_universe,
-    top_opportunities,
-)
 from monitor.research.models.scoring import (
+    CRYPTO_MANDATORY,
+    CRYPTO_MODEL_VERSION,
+    CRYPTO_WEIGHTS,
     CryptoInputs,
+    EQUITY_MANDATORY,
+    EQUITY_MODEL_VERSION,
+    ETF_MANDATORY,
+    ETF_MODEL_VERSION,
     EquityInputs,
     EtfInputs,
+    FundamentalObservation,
+    MODEL_RULES,
+    MODEL_VERSION,
     ResearchScore,
     score_crypto,
     score_equity,
     score_etf,
 )
-from monitor.research.news.ingest import ingest_hackernews, ingest_sec_filings
-from monitor.research.providers.aggregator import AggregatedMetric, fetch_metrics_for_ticker
+from monitor.research.models.scanner import (
+    DEFAULT_CRYPTO_UNIVERSE,
+    DEFAULT_EQUITY_UNIVERSE,
+    DEFAULT_ETF_UNIVERSE,
+    EquityFundamentalsBundle,
+    ScanError,
+    ScanReport,
+    build_equity_inputs,
+    coingecko_id_for,
+    fetch_crypto_fundamentals,
+    fetch_equity_fundamentals,
+    fetch_etf_fundamentals,
+    fetch_yahoo_history,
+    scan_one,
+    scan_universe,
+    top_opportunities,
+    yahoo_symbol_for,
+)
+from monitor.research.news.ingest import (
+    ingest_hackernews,
+    ingest_sec_filings,
+)
 from monitor.research.providers.sec_edgar import (
-    CONCEPT_REGISTRY,
-    FundamentalPeriod,
+    DEFAULT_USER_AGENT,
+    FUNDAMENTAL_VALUES_FOR_TESTS,
+    ForeignIssuerError,
+    FundamentalValue,
     SecEdgarError,
     SecEdgarRateLimited,
-    fetch_concept,
-    fetch_submissions,
-    normalize_cik,
-    ticker_to_cik_map,
+    compute_debt_to_equity,
+    compute_fcf,
+    compute_gross_margin,
+    compute_operating_margin,
+    compute_roe,
+    compute_yoy,
+    configure_rate_limit,
+    fetch_all_metrics,
+    fetch_company_facts,
+    fetch_metric,
+    latest_period,
+    prior_year_period,
+    reset_ticker_table_cache,
+    resolve_cik,
+    resolve_ciks,
 )
-from monitor.research.providers.yahoo_ratios import YahooRatioSnapshot, fetch_ratio_snapshot
+from monitor.research.providers.yahoo_ratios import (
+    YahooRatioSnapshot,
+    fetch_ratio_snapshot,
+)
 from monitor.research.reports import (
     ReportPayload,
     build_daily_payload,
@@ -49,38 +93,84 @@ from monitor.research.reports import (
     render_markdown,
     save_report,
 )
-from monitor.research.technical.indicators import IndicatorSet, compute_indicators
+from monitor.research.technical.indicators import (
+    IndicatorSet,
+    compute_indicators,
+)
 from monitor.storage import database as db
 
-recent_news = db.recent_news
 latest_reports = db.latest_reports
+recent_news = db.recent_news
+
+DEFAULT_EQUITY_UNIVERSE = DEFAULT_EQUITY_UNIVERSE
+DEFAULT_ETF_UNIVERSE = DEFAULT_ETF_UNIVERSE
+DEFAULT_CRYPTO_UNIVERSE = DEFAULT_CRYPTO_UNIVERSE
 
 __all__ = [
-    "AggregatedMetric",
-    "CONCEPT_REGISTRY",
+    "CRYPTO_MANDATORY",
+    "CRYPTO_MODEL_VERSION",
+    "CRYPTO_WEIGHTS",
     "CryptoInputs",
     "DEFAULT_CRYPTO_UNIVERSE",
     "DEFAULT_EQUITY_UNIVERSE",
     "DEFAULT_ETF_UNIVERSE",
+    "EQUITY_MANDATORY",
+    "EQUITY_MODEL_VERSION",
+    "ETF_MANDATORY",
+    "ETF_MODEL_VERSION",
+    "EquityFundamentalsBundle",
     "EquityInputs",
     "EtfInputs",
-    "FundamentalPeriod",
+    "FUNDAMENTAL_VALUES_FOR_TESTS",
+    "ForeignIssuerError",
+    "FundamentalObservation",
+    "FundamentalValue",
     "IndicatorSet",
+    "MODEL_RULES",
+    "MODEL_VERSION",
+    "ReportPayload",
     "ResearchScore",
-    "ScanResult",
+    "ScanError",
+    "ScanReport",
     "SecEdgarError",
     "SecEdgarRateLimited",
     "YahooRatioSnapshot",
+    "build_daily_payload",
+    "build_equity_inputs",
+    "build_weekly_payload",
+    "coingecko_id_for",
+    "compute_debt_to_equity",
+    "compute_fcf",
+    "compute_gross_margin",
+    "compute_operating_margin",
+    "compute_roe",
+    "compute_yoy",
     "compute_indicators",
-    "fetch_concept",
-    "fetch_metrics_for_ticker",
+    "configure_rate_limit",
+    "fetch_all_metrics",
+    "fetch_company_facts",
+    "fetch_crypto_fundamentals",
+    "fetch_equity_fundamentals",
+    "fetch_etf_fundamentals",
+    "fetch_metric",
+    "fetch_yahoo_history",
     "fetch_ratio_snapshot",
-    "fetch_submissions",
-    "normalize_cik",
+    "ingest_hackernews",
+    "ingest_sec_filings",
+    "latest_period",
+    "latest_reports",
+    "prior_year_period",
+    "recent_news",
+    "render_markdown",
+    "reset_ticker_table_cache",
+    "resolve_cik",
+    "resolve_ciks",
+    "save_report",
+    "scan_one",
     "scan_universe",
     "score_crypto",
     "score_equity",
     "score_etf",
-    "ticker_to_cik_map",
     "top_opportunities",
+    "yahoo_symbol_for",
 ]

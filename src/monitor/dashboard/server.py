@@ -682,24 +682,30 @@ def _register_routes(app: FastAPI) -> None:
         asset_kind: str = "stock",
         min_score: float = 0.0,
         min_completeness: float = 0.0,
+        include_inactive: bool = False,
         limit: int = 25,
         _: None = Depends(_require_auth),
     ):
-        """Top-scoring research candidates (model-version aware)."""
-        from monitor.research import (
-            DEFAULT_CRYPTO_UNIVERSE,
-            DEFAULT_EQUITY_UNIVERSE,
-            DEFAULT_ETF_UNIVERSE,
-            top_opportunities,
-        )
+        """Actionable research candidates sorted by model_score.
+
+        By default only ``is_actionable=True and not is_stale`` snapshots
+        are returned. Pass ``include_inactive=true`` to inspect rows
+        that failed the mandatory-evidence gate or have stale data.
+        """
+        from monitor.research.models.scoring import _model_id_for
+        from monitor.storage import database as db
         if asset_kind not in {"stock", "etf", "crypto"}:
             raise HTTPException(
                 status_code=400,
                 detail=f"unknown asset_kind '{asset_kind}'",
             )
         model_id = _model_id_for(asset_kind)
-        snaps = top_opportunities(
-            asset_kind=asset_kind, model_id=model_id, limit=limit
+        snaps = db.top_research_snapshots(
+            model_id=model_id,
+            asset_kind=asset_kind,
+            actionable_only=not include_inactive,
+            exclude_stale=not include_inactive,
+            limit=limit,
         )
         out = []
         for s in snaps:
@@ -707,56 +713,85 @@ def _register_routes(app: FastAPI) -> None:
                 continue
             if s.data_completeness < min_completeness:
                 continue
-            out.append(s.to_dict())
+            out.append({
+                "id": s.id,
+                "symbol": s.symbol,
+                "asset_kind": s.asset_kind,
+                "model_id": s.model_id,
+                "model_version": s.scoring_model_version,
+                "overall_score": round(s.overall_score, 4),
+                "valuation_score": round(s.valuation_score, 4),
+                "quality_score": round(s.quality_score, 4),
+                "growth_score": round(s.growth_score, 4),
+                "momentum_score": round(s.momentum_score, 4),
+                "risk_score": round(s.risk_score, 4),
+                "data_completeness": round(s.data_completeness, 4),
+                "required_evidence_met": bool(s.required_evidence_met),
+                "is_stale": bool(s.is_stale),
+                "is_actionable": bool(s.is_actionable),
+                "metrics_as_of": s.metrics_as_of.isoformat() if s.metrics_as_of else None,
+                "data_freshness_days": s.data_freshness_days,
+                "captured_at": s.captured_at.isoformat() if s.captured_at else None,
+            })
         return out
 
     @app.get("/api/research/snapshot/{symbol}")
     def snapshot(symbol: str, _: None = Depends(_require_auth)):
-        """Return the latest research snapshot for ``symbol`` across all
-        asset kinds and model versions."""
-        from monitor.research import top_opportunities
+        """Return the latest research snapshot per asset kind for ``symbol``.
 
+        Actionable snapshots are preferred; if none exist we fall
+        back to the latest in-actionable snapshot so the endpoint
+        always reports something rather than a misleading 200 with
+        an empty list.
+        """
+        from monitor.research.models.scoring import (
+            EQUITY_MODEL_VERSION,
+            ETF_MODEL_VERSION,
+            CRYPTO_MODEL_VERSION,
+        )
         out = []
-        for kind in ("stock", "etf", "crypto"):
-            snaps = top_opportunities(
-                asset_kind=kind, model_id=_model_id_for(kind), limit=1
-            )
-            for s in snaps:
-                if s.symbol.upper() == symbol.upper():
-                    out.append(s.to_dict())
+        sym = symbol.upper()
+        for kind, model_id in (
+            ("stock", EQUITY_MODEL_VERSION),
+            ("etf", ETF_MODEL_VERSION),
+            ("crypto", CRYPTO_MODEL_VERSION),
+        ):
+            snap = db.latest_research_snapshot(sym, model_id=model_id)
+            if snap is not None:
+                out.append(snap.to_dict())
         return {"snapshots": out}
 
     @app.get("/api/research/fundamentals/{symbol}")
     def fundamentals(symbol: str, _: None = Depends(_require_auth)):
-        """Return the latest fundamentals for ``symbol``.
+        """Return the most-recent ResearchSnapshot for ``symbol``.
 
-        Returns whatever the SEC EDGAR / Yahoo providers could fetch;
-        missing metrics are surfaced with ``None`` rather than zero so
-        the dashboard can flag ``is_complete=False`` honestly.
+        The scanner stores per-symbol snapshots that already contain
+        raw inputs, valuation/quality/growth/momentum/risk sub-scores,
+        model version and provenance. The dashboard consumes those
+        first; if none exist the dashboard triggers a synchronous
+        single-symbol scan so the response is always truthful.
         """
-        from monitor.research import (
-            fetch_metrics_for_ticker,
-            fetch_ratio_snapshot,
-        )
         sym = symbol.upper().replace("COIN:", "")
+        asset_kind = "crypto" if sym.startswith("COIN:") or symbol.upper().startswith("COIN:") else "stock"
+        snap = db.latest_research_snapshot(
+            sym, model_id=EQUITY_MODEL_VERSION if asset_kind != "crypto" else CRYPTO_MODEL_VERSION
+        )
+        if snap is not None:
+            return snap.to_dict()
+        # Cold path: synchronously scan one symbol.
+        from monitor.research.models.scanner import scan_one
+
         try:
-            fundamentals_map = fetch_metrics_for_ticker(
-                sym, sec_provider=None
+            score, _err, _obs = scan_one(symbol.upper(), asset_kind)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("dashboard.fundamentals.scan_failed symbol=%s err=%s", symbol, exc)
+            score = None
+        if score is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No fundamentals available for {symbol} (network or rate-limit)",
             )
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("dashboard.fundamentals.sec_failed symbol=%s err=%s", symbol, exc)
-            fundamentals_map = {}
-        try:
-            snapshot = fetch_ratio_snapshot(sym)
-            ratio_dict = snapshot.to_dict()
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("dashboard.fundamentals.yahoo_failed symbol=%s err=%s", symbol, exc)
-            ratio_dict = {}
-        return {
-            "symbol": sym,
-            "fundamentals": {k: v.to_dict() for k, v in fundamentals_map.items()},
-            "yahoo_ratios": ratio_dict,
-        }
+        return score.to_dict()
 
     @app.get("/api/research/news")
     def news(symbols: str = "", limit: int = 25, _: None = Depends(_require_auth)):
@@ -768,28 +803,36 @@ def _register_routes(app: FastAPI) -> None:
         }
 
     @app.post("/api/research/scan")
-    def trigger_scan(_: None = Depends(_require_auth)):
-        """Run a full scan synchronously (Phase 3: small universe).
-
-        The scanner pulls fundamentals, computes technicals and
-        persists a versioned snapshot per symbol. It is safe to call
-        repeatedly; duplicate snapshots are recorded with new
-        ``captured_at`` timestamps.
+    def trigger_scan(
+        body: Optional[dict] = None,
+        _: None = Depends(_require_auth),
+    ):
+        """Run a synchronous full scan via the production research
+        service. Accepts an optional JSON body ``{"kinds": ["stock",
+        "etf", "crypto"], "min_history_bars": 250}`` for partial scans.
         """
-        from monitor.research import (
+        from monitor.research.models.scanner import (
             DEFAULT_CRYPTO_UNIVERSE,
             DEFAULT_EQUITY_UNIVERSE,
             DEFAULT_ETF_UNIVERSE,
             scan_universe,
         )
-
+        body = body or {}
+        kinds = body.get("kinds", ["stock", "etf", "crypto"])
+        min_history_bars = int(body.get("min_history_bars", 250))
         results: dict = {}
-        for kind, universe in (
-            ("stock", DEFAULT_EQUITY_UNIVERSE),
-            ("etf", DEFAULT_ETF_UNIVERSE),
-            ("crypto", DEFAULT_CRYPTO_UNIVERSE),
-        ):
-            results[kind] = scan_universe(universe, asset_kind=kind).to_dict()
+        for kind in kinds:
+            if kind == "stock":
+                universe = DEFAULT_EQUITY_UNIVERSE
+            elif kind == "etf":
+                universe = DEFAULT_ETF_UNIVERSE
+            elif kind == "crypto":
+                universe = DEFAULT_CRYPTO_UNIVERSE
+            else:
+                continue
+            results[kind] = scan_universe(
+                universe, asset_kind=kind, min_history_bars=min_history_bars
+            ).to_dict()
         return results
 
     @app.get("/api/research/reports")
@@ -996,23 +1039,32 @@ class _ResearchProviderBundle:
 
 
 def _build_indicators(symbol: str, *, db_session=None) -> Optional[dict]:
-    """Return the latest computed indicators for ``symbol`` if any cached
-    history exists. The dashboard does not compute indicators on
-    demand; callers should precompute via the scanner.
-    """
-    # Look up the latest snapshot in the research_snapshots table for
-    # the symbol - the scanner stores both indicators and scores in
-    # the snapshot's rationale/positives/negatives for now. The next
-    # Phase will add a dedicated indicators_history table.
-    from monitor.research import top_opportunities
+    """Look up the latest computed indicators snapshot for ``symbol``.
 
-    for kind in ("stock", "etf", "crypto"):
-        snaps = db.top_research_snapshots(model_id=_model_id_for(kind), limit=50)
-        for s in snaps:
-            if s.symbol == symbol:
-                # Surface last-known-good metrics from the rationale.
-                return {"captured_at": s.captured_at.isoformat()}
-    return None
+    Returns ``None`` when no snapshot exists. The scanner computes
+    indicators during scan_one(); the dashboard does not recompute them.
+    """
+    from monitor.research.models.scoring import (
+        CRYPTO_MODEL_VERSION,
+        EQUITY_MODEL_VERSION,
+        ETF_MODEL_VERSION,
+    )
+
+    sym = symbol.upper().replace("COIN:", "")
+    candidates = []
+    for model_id in (EQUITY_MODEL_VERSION, ETF_MODEL_VERSION, CRYPTO_MODEL_VERSION):
+        snap = db.latest_research_snapshot(sym, model_id=model_id)
+        if snap is not None:
+            candidates.append(snap)
+    if not candidates:
+        return None
+    snap = max(candidates, key=lambda s: s.captured_at)
+    return {
+        "captured_at": snap.captured_at.isoformat() if snap.captured_at else None,
+        "indicator_metrics": snap.indicator_metrics,
+        "metrics_as_of": snap.metrics_as_of.isoformat() if snap.metrics_as_of else None,
+        "data_freshness_days": snap.data_freshness_days,
+    }
 
 
 def _model_id_for(asset_kind: str) -> str:

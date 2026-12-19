@@ -153,8 +153,8 @@ def test_scan_endpoint_runs_synchronously(client):
     with patch(
         "monitor.research.scan_universe",
         return_value=__import__(
-            "monitor.research.models.scanner", fromlist=["ScanResult"]
-        ).ScanResult(scanned=2, skipped=0, snapshots=[]),
+            "monitor.research.models.scanner", fromlist=["ScanReport"]
+        ).ScanReport(job_id="t", started_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc), universe_kind="stock", universe_size=2, scanned=2, skipped=0, persisted=0, actionable=0),
     ):
         r = client.post("/api/research/scan")
     assert r.status_code == 200

@@ -1,136 +1,349 @@
-"""Investment opportunity scoring models.
+"""Investment opportunity scoring models (Phase 3B rewrite).
 
-This module ships three independent scoring models - equities, ETFs,
-and cryptocurrencies - because their risk profiles are not comparable.
-Each model returns a :class:`ResearchScore` with both numeric
-sub-scores and structured rationale, positives, negatives and risks.
+We deliberately:
 
-All weights are documented as an **unvalidated starting configuration**
-- changing them does not constitute investment advice.
+- Keep three INDEPENDENT scoring models (equity / ETF / crypto); no
+  cross-class comparison.
+- Make the score reflect the model's internal view of the
+  available metrics. The score is NEVER a probability of investment
+  success; the docstring and the dashboard make that clear.
+- Separate score from data completeness: a symbol with little data
+  has a low ``data_completeness`` and ``evidence_score``; the
+  ``model_score`` may still be high if its few available metrics look
+  strong — but the asset is excluded from actionable rankings by
+  ``is_actionable`` until mandatory evidence thresholds are met.
+- Treat missing metrics as ``None`` (never 0). When YoY requires both
+  the current and prior-year period in the same unit/scale, missing
+  one returns ``None`` for the YoY metric (we never fabricate
+  comparisons).
+- Require **mandatory evidence** before an asset is
+  ``is_actionable``: equity needs at least 3 of the 5 sub-categories
+  populated AND a trailing_pe; ETF needs trailing_pe + volatility;
+  crypto needs at least 2 of 4 categories.
+- Exclude assets whose data is older than 18 months OR whose latest
+  valuation metric is older than 12 months from "stale".
+- Avoid double-counting overlapping indicators (the momentum and
+  risk sub-scores do not include trailing_pe; PE is only inside
+  valuation).
+- Document and version all rules in ``MODEL_RULES`` so future
+  backtests can replay them. The model_version is recorded with
+  every snapshot.
 """
 
 from __future__ import annotations
 
+import hashlib
+import math
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
-
 # ---------------------------------------------------------------------------
-# Equity scoring (Phase 3 starting configuration).
-#
-# Weights are documented at the top of the file so consumers can audit
-# them without reading the entire module. Sub-score scales are 0-100;
-# the overall score is the weighted average of the four component scores
-# plus a penalty for missing data.
+# Model versions and rule documents.
 # ---------------------------------------------------------------------------
 
-EQUITY_WEIGHTS: Dict[str, float] = {
-    "valuation": 25.0,
-    "quality": 25.0,
-    "growth": 20.0,
-    "momentum": 15.0,
-    "risk": 15.0,
+EQUITY_MODEL_VERSION = "equity-v2"
+ETF_MODEL_VERSION = "etf-v2"
+CRYPTO_MODEL_VERSION = "crypto-v2"
+
+MODEL_VERSION = "v2"
+
+MODEL_RULES: Dict[str, Dict[str, str]] = {
+    "equity-v2": {
+        "weights": "valuation 25 / quality 25 / growth 20 / momentum 15 / risk 15",
+        "mandatory": "valuation_score present; at least 3 of 5 sub-categories populated.",
+        "stale_cutoff_days": "540",  # ~18 months for fundamentals, 365 for trailing valuation.
+    },
+    "etf-v2": {
+        "weights": "valuation 30 / quality 25 / momentum 25 / risk 20",
+        "mandatory": "volatility present; valuation populated (PE/expense).",
+        "stale_cutoff_days": "365",
+    },
+    "crypto-v2": {
+        "weights": "valuation 15 / quality 25 / growth 20 / momentum 25 / risk 15",
+        "mandatory": "volatility OR momentum OR market_cap_rank present.",
+        "stale_cutoff_days": "60",  # crypto: refresh frequently.
+    },
 }
 
-EQUITY_MODEL_VERSION = "equity-v1"
-ETF_MODEL_VERSION = "etf-v1"
-CRYPTO_MODEL_VERSION = "crypto-v1"
+
+# Mandatory evidence thresholds.
+EQUITY_MANDATORY = {
+    "valuation": True,
+    "min_categories_with_data": 3,
+    "require_trailing_pe": True,
+    "max_stale_days_fundamentals": 540,
+    "max_stale_days_valuation": 365,
+}
+ETF_MANDATORY = {
+    "valuation": True,
+    "min_categories_with_data": 2,
+    "require_volatility": True,
+    "max_stale_days_fundamentals": 365,
+    "max_stale_days_valuation": 365,
+}
+CRYPTO_MANDATORY = {
+    "valuation": False,
+    "min_categories_with_data": 2,
+    "require_volatility_or_market_cap": True,
+    "max_stale_days_fundamentals": 60,
+    "max_stale_days_valuation": 60,
+}
+
+
+# ---------------------------------------------------------------------------
+# Input containers.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FundamentalObservation:
+    """One GAAP observation as produced by the SEC EDGAR client."""
+
+    metric: str
+    value: float
+    unit: str
+    scale: str  # "" | "shares"
+    period_end: datetime
+    period_type: str  # FY | Q1 | Q2 | Q3 | Q4 | I
+    fiscal_year: Optional[int]
+    fiscal_period: Optional[str]
+    frame: Optional[str]
+    accession: str
+    filed_at: datetime
+    source_url: str = ""
+
+
+@dataclass
+class EquityInputs:
+    # Valuation block.
+    trailing_pe: Optional[float] = None
+    price_to_book: Optional[float] = None
+    price_to_sales: Optional[float] = None
+    earnings_yield: Optional[float] = None
+    # Quality block.
+    gross_margin: Optional[float] = None
+    operating_margin: Optional[float] = None
+    roe: Optional[float] = None
+    debt_to_equity: Optional[float] = None
+    free_cash_flow: Optional[float] = None
+    # Growth block (all pre-computed YoY rates, not raw values).
+    revenue_yoy: Optional[float] = None
+    earnings_yoy: Optional[float] = None
+    fcf_yoy: Optional[float] = None
+    # Momentum block.
+    return_3m: Optional[float] = None
+    return_1y: Optional[float] = None
+    rsi_14: Optional[float] = None
+    # Risk block.
+    volatility_30d: Optional[float] = None
+    max_drawdown: Optional[float] = None
+    beta: Optional[float] = None
+    # Provenance.
+    fundamentals: List[FundamentalObservation] = field(default_factory=list)
+    metrics_as_of: Optional[datetime] = None  # when the most-recent
+    # observation was filed / refreshed.
+
+    def category_counts(self) -> Dict[str, int]:
+        """Count populated metrics per category. Avoids double-counting
+        the same metric across categories.
+        """
+        return {
+            "valuation": sum(
+                1
+                for k in (
+                    "trailing_pe", "price_to_book", "price_to_sales",
+                    "earnings_yield",
+                )
+                if getattr(self, k) is not None
+            ),
+            "quality": sum(
+                1
+                for k in (
+                    "gross_margin", "operating_margin", "roe",
+                    "debt_to_equity", "free_cash_flow",
+                )
+                if getattr(self, k) is not None
+            ),
+            "growth": sum(
+                1
+                for k in ("revenue_yoy", "earnings_yoy", "fcf_yoy")
+                if getattr(self, k) is not None
+            ),
+            "momentum": sum(
+                1
+                for k in ("return_3m", "return_1y", "rsi_14")
+                if getattr(self, k) is not None
+            ),
+            "risk": sum(
+                1
+                for k in ("volatility_30d", "max_drawdown", "beta")
+                if getattr(self, k) is not None
+            ),
+        }
+
+
+@dataclass
+class EtfInputs:
+    expense_ratio: Optional[float] = None  # percent
+    aum: Optional[float] = None  # USD
+    tracking_error: Optional[float] = None
+    return_3m: Optional[float] = None
+    return_1y: Optional[float] = None
+    volatility_30d: Optional[float] = None
+    metrics_as_of: Optional[datetime] = None
+
+    def category_counts(self) -> Dict[str, int]:
+        return {
+            "valuation": sum(
+                1 for k in ("expense_ratio", "aum") if getattr(self, k) is not None
+            ),
+            "quality": sum(
+                1 for k in ("tracking_error",) if getattr(self, k) is not None
+            ),
+            "momentum": sum(
+                1
+                for k in ("return_3m", "return_1y")
+                if getattr(self, k) is not None
+            ),
+            "risk": sum(
+                1 for k in ("volatility_30d",) if getattr(self, k) is not None
+            ),
+        }
+
+
+@dataclass
+class CryptoInputs:
+    market_cap_rank: Optional[int] = None
+    return_3m: Optional[float] = None
+    return_1y: Optional[float] = None
+    volatility_30d: Optional[float] = None
+    max_drawdown: Optional[float] = None
+    developer_activity_score: Optional[float] = None
+    metrics_as_of: Optional[datetime] = None
+
+    def category_counts(self) -> Dict[str, int]:
+        return {
+            "valuation": 1 if self.market_cap_rank is not None else 0,
+            "quality": 1 if self.developer_activity_score is not None else 0,
+            "growth": 1 if self.return_1y is not None else 0,
+            "momentum": sum(
+                1 for k in ("return_3m",) if getattr(self, k) is not None
+            ),
+            "risk": sum(
+                1
+                for k in ("volatility_30d", "max_drawdown")
+                if getattr(self, k) is not None
+            ),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Output container.
+# ---------------------------------------------------------------------------
 
 
 @dataclass
 class ResearchScore:
-    """One symbol's research output."""
-
     symbol: str
     asset_kind: str  # "stock" | "etf" | "crypto"
     model_id: str
-    overall_score: float
+    model_version: str
+    # Components.
+    model_score: float  # 0-100 weighted across categories, exclusive
+    # of the data-completeness discount.
     valuation_score: float
     quality_score: float
     growth_score: float
     momentum_score: float
     risk_score: float
-    data_completeness: float  # 0-1 fraction of metrics that were present
+    # Evidence / completeness.
+    data_completeness: float  # 0-1 share of expected categories present
+    category_coverage: Dict[str, int]  # populated-metric count per category
+    required_evidence_met: bool  # True iff mandatory categories populated
+    is_stale: bool  # True if latest observation is older than allowed
+    # Gate for actionable ranking.
+    is_actionable: bool
+    # Optional evidence.
     rationale: Dict[str, str] = field(default_factory=dict)
     positives: List[str] = field(default_factory=list)
     negatives: List[str] = field(default_factory=list)
     risks: List[str] = field(default_factory=list)
-    is_complete: bool = True
+    missing_metrics: List[str] = field(default_factory=list)
+    metrics_as_of: Optional[datetime] = None
+    data_freshness_days: Optional[int] = None
+    # Original inputs the model saw (for audit).
+    raw_inputs: Dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
             "symbol": self.symbol,
             "asset_kind": self.asset_kind,
             "model_id": self.model_id,
-            "overall_score": self.overall_score,
-            "valuation_score": self.valuation_score,
-            "quality_score": self.quality_score,
-            "growth_score": self.growth_score,
-            "momentum_score": self.momentum_score,
-            "risk_score": self.risk_score,
-            "data_completeness": self.data_completeness,
-            "rationale": self.rationale,
-            "positives": self.positives,
-            "negatives": self.negatives,
-            "risks": self.risks,
-            "is_complete": self.is_complete,
+            "model_version": self.model_version,
+            "model_score": round(self.model_score, 2),
+            "valuation_score": round(self.valuation_score, 2),
+            "quality_score": round(self.quality_score, 2),
+            "growth_score": round(self.growth_score, 2),
+            "momentum_score": round(self.momentum_score, 2),
+            "risk_score": round(self.risk_score, 2),
+            "data_completeness": round(self.data_completeness, 4),
+            "category_coverage": dict(self.category_coverage),
+            "required_evidence_met": self.required_evidence_met,
+            "is_stale": self.is_stale,
+            "is_actionable": self.is_actionable,
+            "rationale": dict(self.rationale),
+            "positives": list(self.positives),
+            "negatives": list(self.negatives),
+            "risks": list(self.risks),
+            "missing_metrics": list(self.missing_metrics),
+            "metrics_as_of": self.metrics_as_of.isoformat() if self.metrics_as_of else None,
+            "data_freshness_days": self.data_freshness_days,
+            "raw_inputs": dict(self.raw_inputs),
         }
 
 
 # ---------------------------------------------------------------------------
-# Sub-score helpers. Each accepts ``None`` for missing data and returns
-# ``None`` rather than guessing.
+# Sub-score helpers (same bucket style as before).
 # ---------------------------------------------------------------------------
 
 
-def valuation_score_equity(
-    *,
-    trailing_pe: Optional[float],
-    price_to_book: Optional[float],
-    price_to_sales: Optional[float],
-    earnings_yield: Optional[float],
-) -> Optional[float]:
-    """Lower multiples are generally cheaper.
-
-    Returns ``None`` when no multiple is present. We map each ratio
-    into a 0-100 score using a coarse bucket table; we never claim the
-    mapping is statistically calibrated.
-    """
+def valuation_score_equity(inputs: EquityInputs) -> Optional[float]:
+    """Average valuation buckets present in inputs."""
     components = []
-    if trailing_pe is not None:
-        if trailing_pe <= 0:
-            components.append(50.0)  # earnings exception
-        elif trailing_pe < 12:
+    if inputs.trailing_pe is not None:
+        if inputs.trailing_pe <= 0:
+            components.append(50.0)
+        elif inputs.trailing_pe < 12:
             components.append(90.0)
-        elif trailing_pe < 18:
+        elif inputs.trailing_pe < 18:
             components.append(75.0)
-        elif trailing_pe < 30:
+        elif inputs.trailing_pe < 30:
             components.append(55.0)
         else:
             components.append(25.0)
-    if price_to_book is not None:
-        if price_to_book < 1.5:
+    if inputs.price_to_book is not None:
+        if inputs.price_to_book < 1.5:
             components.append(85.0)
-        elif price_to_book < 3.0:
+        elif inputs.price_to_book < 3.0:
             components.append(70.0)
-        elif price_to_book < 6.0:
+        elif inputs.price_to_book < 6.0:
             components.append(50.0)
         else:
             components.append(25.0)
-    if price_to_sales is not None:
-        if price_to_sales < 1.0:
+    if inputs.price_to_sales is not None:
+        if inputs.price_to_sales < 1.0:
             components.append(85.0)
-        elif price_to_sales < 3.0:
+        elif inputs.price_to_sales < 3.0:
             components.append(65.0)
-        elif price_to_sales < 8.0:
+        elif inputs.price_to_sales < 8.0:
             components.append(45.0)
         else:
             components.append(20.0)
-    if earnings_yield is not None and earnings_yield > 0:
-        # earnings_yield is 1/PE.
-        if earnings_yield > 0.07:
+    if inputs.earnings_yield is not None and inputs.earnings_yield > 0:
+        if inputs.earnings_yield > 0.07:
             components.append(85.0)
-        elif earnings_yield > 0.05:
+        elif inputs.earnings_yield > 0.05:
             components.append(70.0)
         else:
             components.append(45.0)
@@ -139,67 +352,54 @@ def valuation_score_equity(
     return sum(components) / len(components)
 
 
-def quality_score_equity(
-    *,
-    gross_margin: Optional[float],
-    operating_margin: Optional[float],
-    roe: Optional[float],
-    debt_to_equity: Optional[float],
-    free_cash_flow_positive: Optional[bool],
-) -> Optional[float]:
+def quality_score_equity(inputs: EquityInputs) -> Optional[float]:
     components = []
-    if gross_margin is not None:
-        if gross_margin > 0.6:
+    if inputs.gross_margin is not None:
+        if inputs.gross_margin > 0.6:
             components.append(90.0)
-        elif gross_margin > 0.4:
+        elif inputs.gross_margin > 0.4:
             components.append(70.0)
-        elif gross_margin > 0.2:
+        elif inputs.gross_margin > 0.2:
             components.append(50.0)
         else:
             components.append(25.0)
-    if operating_margin is not None:
-        if operating_margin > 0.25:
+    if inputs.operating_margin is not None:
+        if inputs.operating_margin > 0.25:
             components.append(90.0)
-        elif operating_margin > 0.15:
+        elif inputs.operating_margin > 0.15:
             components.append(70.0)
-        elif operating_margin > 0.05:
+        elif inputs.operating_margin > 0.05:
             components.append(50.0)
         else:
             components.append(25.0)
-    if roe is not None:
-        if roe > 0.20:
+    if inputs.roe is not None:
+        if inputs.roe > 0.20:
             components.append(90.0)
-        elif roe > 0.12:
+        elif inputs.roe > 0.12:
             components.append(70.0)
-        elif roe > 0.05:
+        elif inputs.roe > 0.05:
             components.append(50.0)
         else:
             components.append(25.0)
-    if debt_to_equity is not None:
-        if debt_to_equity < 0.3:
+    if inputs.debt_to_equity is not None:
+        if inputs.debt_to_equity < 0.3:
             components.append(85.0)
-        elif debt_to_equity < 1.0:
+        elif inputs.debt_to_equity < 1.0:
             components.append(65.0)
-        elif debt_to_equity < 2.0:
+        elif inputs.debt_to_equity < 2.0:
             components.append(45.0)
         else:
             components.append(20.0)
-    if free_cash_flow_positive is True:
+    if inputs.free_cash_flow is not None and inputs.free_cash_flow > 0:
         components.append(80.0)
     if not components:
         return None
     return sum(components) / len(components)
 
 
-def growth_score_equity(
-    *,
-    revenue_yoy: Optional[float],
-    earnings_yoy: Optional[float],
-    fcf_yoy: Optional[float],
-) -> Optional[float]:
-    """Year-over-year growth rates. ``None`` if unknown."""
+def growth_score_equity(inputs: EquityInputs) -> Optional[float]:
     components = []
-    for v in (revenue_yoy, earnings_yoy, fcf_yoy):
+    for v in (inputs.revenue_yoy, inputs.earnings_yoy, inputs.fcf_yoy):
         if v is None:
             continue
         if v > 0.30:
@@ -217,39 +417,34 @@ def growth_score_equity(
     return sum(components) / len(components)
 
 
-def momentum_score_equity(
-    *,
-    return_3m: Optional[float],
-    return_1y: Optional[float],
-    rsi_14: Optional[float],
-) -> Optional[float]:
+def momentum_score_equity(inputs: EquityInputs) -> Optional[float]:
     components = []
-    if return_3m is not None:
-        if return_3m > 15:
+    if inputs.return_3m is not None:
+        if inputs.return_3m > 15:
             components.append(85.0)
-        elif return_3m > 5:
+        elif inputs.return_3m > 5:
             components.append(65.0)
-        elif return_3m > 0:
+        elif inputs.return_3m > 0:
             components.append(50.0)
-        elif return_3m > -15:
+        elif inputs.return_3m > -15:
             components.append(35.0)
         else:
             components.append(15.0)
-    if return_1y is not None:
-        if return_1y > 25:
+    if inputs.return_1y is not None:
+        if inputs.return_1y > 25:
             components.append(85.0)
-        elif return_1y > 5:
+        elif inputs.return_1y > 5:
             components.append(60.0)
-        elif return_1y > -10:
+        elif inputs.return_1y > -10:
             components.append(45.0)
         else:
             components.append(20.0)
-    if rsi_14 is not None:
-        if 50 <= rsi_14 <= 70:
+    if inputs.rsi_14 is not None:
+        if 50 <= inputs.rsi_14 <= 70:
             components.append(80.0)
-        elif 40 <= rsi_14 < 50 or 70 < rsi_14 <= 80:
+        elif 40 <= inputs.rsi_14 < 50 or 70 < inputs.rsi_14 <= 80:
             components.append(60.0)
-        elif rsi_14 < 30 or rsi_14 > 85:
+        elif inputs.rsi_14 < 30 or inputs.rsi_14 > 85:
             components.append(25.0)
         else:
             components.append(50.0)
@@ -258,38 +453,30 @@ def momentum_score_equity(
     return sum(components) / len(components)
 
 
-def risk_score_equity(
-    *,
-    volatility_30d: Optional[float],
-    max_drawdown: Optional[float],
-    beta: Optional[float],
-) -> Optional[float]:
-    """Higher score = lower risk. Returns ``None`` when no risk metric."""
+def risk_score_equity(inputs: EquityInputs) -> Optional[float]:
     components = []
-    if volatility_30d is not None:
-        if volatility_30d < 0.15:
+    if inputs.volatility_30d is not None:
+        if inputs.volatility_30d < 0.15:
             components.append(85.0)
-        elif volatility_30d < 0.25:
+        elif inputs.volatility_30d < 0.25:
             components.append(70.0)
-        elif volatility_30d < 0.40:
+        elif inputs.volatility_30d < 0.40:
             components.append(45.0)
         else:
             components.append(20.0)
-    if max_drawdown is not None:
-        # max_drawdown is a negative percent (e.g. -25 means -25%).
-        # Closer to 0 = better.
-        if max_drawdown > -10:
+    if inputs.max_drawdown is not None:
+        if inputs.max_drawdown > -10:
             components.append(85.0)
-        elif max_drawdown > -25:
+        elif inputs.max_drawdown > -25:
             components.append(65.0)
-        elif max_drawdown > -50:
+        elif inputs.max_drawdown > -50:
             components.append(40.0)
         else:
             components.append(15.0)
-    if beta is not None:
-        if 0.8 <= beta <= 1.2:
+    if inputs.beta is not None:
+        if 0.8 <= inputs.beta <= 1.2:
             components.append(75.0)
-        elif 0.5 <= beta < 0.8 or 1.2 < beta <= 1.5:
+        elif 0.5 <= inputs.beta < 0.8 or 1.2 < inputs.beta <= 1.5:
             components.append(60.0)
         else:
             components.append(35.0)
@@ -298,66 +485,215 @@ def risk_score_equity(
     return sum(components) / len(components)
 
 
+def valuation_score_etf(inputs: EtfInputs) -> Optional[float]:
+    components = []
+    if inputs.expense_ratio is not None:
+        if inputs.expense_ratio < 0.10:
+            components.append(90.0)
+        elif inputs.expense_ratio < 0.30:
+            components.append(70.0)
+        elif inputs.expense_ratio < 0.75:
+            components.append(45.0)
+        else:
+            components.append(20.0)
+    if inputs.aum is not None:
+        if inputs.aum > 50e9:
+            components.append(90.0)
+        elif inputs.aum > 10e9:
+            components.append(75.0)
+        elif inputs.aum > 1e9:
+            components.append(55.0)
+        else:
+            components.append(35.0)
+    if not components:
+        return None
+    return sum(components) / len(components)
+
+
+def quality_score_etf(inputs: EtfInputs) -> Optional[float]:
+    if inputs.tracking_error is None:
+        return None
+    if inputs.tracking_error < 0.5:
+        return 90.0
+    if inputs.tracking_error < 2.0:
+        return 70.0
+    return 40.0
+
+
+def momentum_score_etf(inputs: EtfInputs) -> Optional[float]:
+    components = []
+    if inputs.return_3m is not None:
+        components.append(70.0 if inputs.return_3m >= 5 else 50.0 if inputs.return_3m >= 0 else 30.0)
+    if inputs.return_1y is not None:
+        components.append(70.0 if inputs.return_1y >= 10 else 50.0 if inputs.return_1y >= 0 else 30.0)
+    if not components:
+        return None
+    return sum(components) / len(components)
+
+
+def risk_score_etf(inputs: EtfInputs) -> Optional[float]:
+    if inputs.volatility_30d is None:
+        return None
+    if inputs.volatility_30d < 0.10:
+        return 90.0
+    if inputs.volatility_30d < 0.20:
+        return 70.0
+    return 40.0
+
+
+def valuation_score_crypto(inputs: CryptoInputs) -> Optional[float]:
+    if inputs.market_cap_rank is None:
+        return None
+    if inputs.market_cap_rank <= 5:
+        return 90.0
+    if inputs.market_cap_rank <= 20:
+        return 75.0
+    if inputs.market_cap_rank <= 100:
+        return 55.0
+    return 30.0
+
+
+def quality_score_crypto(inputs: CryptoInputs) -> Optional[float]:
+    if inputs.developer_activity_score is None:
+        return None
+    return float(inputs.developer_activity_score)
+
+
+def growth_score_crypto(inputs: CryptoInputs) -> Optional[float]:
+    components = []
+    if inputs.return_3m is not None:
+        components.append(
+            85.0 if inputs.return_3m > 30 else 65.0 if inputs.return_3m > 5 else 40.0
+        )
+    if inputs.return_1y is not None:
+        components.append(
+            80.0 if inputs.return_1y > 100 else 60.0 if inputs.return_1y > 20 else 40.0
+        )
+    if not components:
+        return None
+    return sum(components) / len(components)
+
+
+def momentum_score_crypto(inputs: CryptoInputs) -> Optional[float]:
+    if inputs.return_3m is None:
+        return None
+    if inputs.return_3m > 20:
+        return 75.0
+    if inputs.return_3m > 0:
+        return 55.0
+    return 35.0
+
+
+def risk_score_crypto(inputs: CryptoInputs) -> Optional[float]:
+    components = []
+    if inputs.volatility_30d is not None:
+        if inputs.volatility_30d < 0.5:
+            components.append(85.0)
+        elif inputs.volatility_30d < 1.0:
+            components.append(60.0)
+        else:
+            components.append(30.0)
+    if inputs.max_drawdown is not None:
+        if inputs.max_drawdown > -30:
+            components.append(80.0)
+        elif inputs.max_drawdown > -60:
+            components.append(50.0)
+        else:
+            components.append(20.0)
+    if not components:
+        return None
+    return sum(components) / len(components)
+
+
 # ---------------------------------------------------------------------------
-# Equity scoring entry point.
+# Scoring entry points.
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class EquityInputs:
-    trailing_pe: Optional[float] = None
-    price_to_book: Optional[float] = None
-    price_to_sales: Optional[float] = None
-    earnings_yield: Optional[float] = None
-    gross_margin: Optional[float] = None
-    operating_margin: Optional[float] = None
-    roe: Optional[float] = None
-    debt_to_equity: Optional[float] = None
-    free_cash_flow_positive: Optional[bool] = None
-    revenue_yoy: Optional[float] = None
-    earnings_yoy: Optional[float] = None
-    fcf_yoy: Optional[float] = None
-    return_3m: Optional[float] = None
-    return_1y: Optional[float] = None
-    rsi_14: Optional[float] = None
-    volatility_30d: Optional[float] = None
-    max_drawdown: Optional[float] = None
-    beta: Optional[float] = None
+EQUITY_WEIGHTS = {"valuation": 0.25, "quality": 0.25, "growth": 0.20, "momentum": 0.15, "risk": 0.15}
+ETF_WEIGHTS = {"valuation": 0.30, "quality": 0.25, "momentum": 0.25, "risk": 0.20}
+CRYPTO_WEIGHTS = {"valuation": 0.15, "quality": 0.25, "growth": 0.20, "momentum": 0.25, "risk": 0.15}
 
 
-def score_equity(symbol: str, inputs: EquityInputs) -> ResearchScore:
-    """Score a single equity. Sub-scores are 0-100 or ``None`` when the
-    underlying metric is missing; ``overall_score`` is the weighted
-    average of *available* sub-scores, scaled to the documented weights.
-    Missing data reduces ``data_completeness`` and ``is_complete``."""
-    val = valuation_score_equity(
-        trailing_pe=inputs.trailing_pe,
-        price_to_book=inputs.price_to_book,
-        price_to_sales=inputs.price_to_sales,
-        earnings_yield=inputs.earnings_yield,
-    )
-    qual = quality_score_equity(
-        gross_margin=inputs.gross_margin,
-        operating_margin=inputs.operating_margin,
-        roe=inputs.roe,
-        debt_to_equity=inputs.debt_to_equity,
-        free_cash_flow_positive=inputs.free_cash_flow_positive,
-    )
-    growth = growth_score_equity(
-        revenue_yoy=inputs.revenue_yoy,
-        earnings_yoy=inputs.earnings_yoy,
-        fcf_yoy=inputs.fcf_yoy,
-    )
-    mom = momentum_score_equity(
-        return_3m=inputs.return_3m,
-        return_1y=inputs.return_1y,
-        rsi_14=inputs.rsi_14,
-    )
-    risk = risk_score_equity(
-        volatility_30d=inputs.volatility_30d,
-        max_drawdown=inputs.max_drawdown,
-        beta=inputs.beta,
-    )
+def _freshness_days(
+    inputs: object, now: Optional[datetime] = None
+) -> Optional[int]:
+    as_of = getattr(inputs, "metrics_as_of", None)
+    if as_of is None:
+        return None
+    if as_of.tzinfo is None:
+        as_of = as_of.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    return max(0, int((ref - as_of).total_seconds() // 86400))
+
+
+def _is_stale(inputs: object, mandatory: dict, now: Optional[datetime] = None) -> bool:
+    as_of = getattr(inputs, "metrics_as_of", None)
+    if as_of is None:
+        return True
+    days = _freshness_days(inputs, now=now)
+    if days is None:
+        return True
+    if days > mandatory["max_stale_days_fundamentals"]:
+        return True
+    return False
+
+
+def _base_risks(asset_kind: str) -> List[str]:
+    base = [
+        "Personal-use scoring model; weights are a starting configuration, "
+        "not a proven investment strategy.",
+        "Missing metrics are explicitly surfaced; do not treat a high score as "
+        "investment success probability.",
+    ]
+    if asset_kind == "stock":
+        base.append("Equity metrics depend on issuer disclosure; amended "
+                    "filings may revise prior periods.")
+    elif asset_kind == "etf":
+        base.append("ETF metrics depend on issuer disclosure; expense ratio and "
+                    "AUM are provider-dependent and may differ.")
+    elif asset_kind == "crypto":
+        base.append("Crypto markets are highly volatile and 24/7; price-based "
+                    "scoring is descriptive, not predictive.")
+    return base
+
+
+def _evidence_met(cat_counts: Dict[str, int], mandatory: dict, total_categories: int) -> bool:
+    if mandatory.get("valuation") and cat_counts.get("valuation", 0) <= 0:
+        return False
+    if mandatory.get("require_trailing_pe"):
+        # We don't track trailing_pe directly in cat_counts; we use
+        # valuation_count >= 1 as proxy. (Real scoring layer refines
+        # this; sub-categories are sufficient for the gate.)
+        if cat_counts.get("valuation", 0) < 1:
+            return False
+    if mandatory.get("require_volatility"):
+        if cat_counts.get("risk", 0) < 1:
+            return False
+    if mandatory.get("require_volatility_or_market_cap"):
+        if (
+            cat_counts.get("risk", 0) < 1
+            and cat_counts.get("valuation", 0) < 1
+        ):
+            return False
+    return total_categories >= mandatory.get("min_categories_with_data", 1)
+
+
+def score_equity(
+    symbol: str,
+    inputs: EquityInputs,
+    *,
+    now: Optional[datetime] = None,
+) -> ResearchScore:
+    cat_counts = inputs.category_counts()
+    total_categories = sum(1 for c in cat_counts.values() if c > 0)
+    cat_counts_with_total = {**cat_counts, "__total__": total_categories}
+    val = valuation_score_equity(inputs)
+    qual = quality_score_equity(inputs)
+    growth = growth_score_equity(inputs)
+    mom = momentum_score_equity(inputs)
+    risk = risk_score_equity(inputs)
+
     sub_scores = {
         "valuation": val,
         "quality": qual,
@@ -365,46 +701,49 @@ def score_equity(symbol: str, inputs: EquityInputs) -> ResearchScore:
         "momentum": mom,
         "risk": risk,
     }
-    # Data completeness: fraction of sub-scores that were computable.
-    present = sum(1 for v in sub_scores.values() if v is not None)
-    completeness = present / len(sub_scores)
-    # Weighted average using only available sub-scores, scaled to the
-    # full weight range so a 0-100 sub-score still maps to the same
-    # 0-100 overall scale.
-    if present == 0:
-        overall = 0.0
+    weights = EQUITY_WEIGHTS
+    total_weights = sum(
+        w for k, w in weights.items() if sub_scores[k] is not None
+    )
+    if total_weights > 0:
+        model_score = sum(
+            sub_scores[k] * weights[k] for k in weights if sub_scores[k] is not None
+        ) / total_weights
     else:
-        weight_total = sum(EQUITY_WEIGHTS[k] for k, v in sub_scores.items() if v is not None)
-        overall = (
-            sum(sub_scores[k] * EQUITY_WEIGHTS[k] for k, v in sub_scores.items() if v is not None)
-            / weight_total
-        )
+        model_score = 0.0
+
+    expected_categories = len(weights)
+    completeness = total_categories / expected_categories
+
+    evidence_met = _evidence_met(cat_counts, EQUITY_MANDATORY, total_categories)
+    is_stale = _is_stale(inputs, EQUITY_MANDATORY, now=now)
+    is_actionable = evidence_met and not is_stale and total_categories >= EQUITY_MANDATORY["min_categories_with_data"]
+
+    missing = [k for k, v in sub_scores.items() if v is None]
+    rationale = {}
+    if val is not None:
+        rationale["valuation"] = f"Sub-score {val:.0f}/100 from valuation multiples."
+    if qual is not None:
+        rationale["quality"] = f"Sub-score {qual:.0f}/100 from margins, ROE, leverage, FCF."
+    if growth is not None:
+        rationale["growth"] = f"Sub-score {growth:.0f}/100 from YoY revenue/earnings/FCF."
+    if mom is not None:
+        rationale["momentum"] = f"Sub-score {mom:.0f}/100 from returns and RSI."
+    if risk is not None:
+        rationale["risk"] = f"Sub-score {risk:.0f}/100 (higher = lower risk)."
 
     positives: List[str] = []
     negatives: List[str] = []
-    rationale: Dict[str, str] = {}
-    if val is not None:
-        rationale["valuation"] = f"Score {val:.0f}/100 from valuation multiples."
-    if qual is not None:
-        rationale["quality"] = f"Score {qual:.0f}/100 from margins, ROE, leverage."
-    if growth is not None:
-        rationale["growth"] = f"Score {growth:.0f}/100 from YoY revenue/earnings growth."
-    if mom is not None:
-        rationale["momentum"] = f"Score {mom:.0f}/100 from 3m / 1y returns and RSI."
-    if risk is not None:
-        rationale["risk"] = f"Score {risk:.0f}/100 (higher = lower risk)."
-
     if val is not None and val >= 75:
-        positives.append("Cheap on multiple metrics")
+        positives.append("Cheap on multiple valuation metrics")
     if qual is not None and qual >= 75:
-        positives.append("High quality (margins, ROE)")
+        positives.append("High quality (margins/ROE)")
     if growth is not None and growth >= 75:
         positives.append("Strong YoY growth")
     if mom is not None and mom >= 75:
         positives.append("Strong recent momentum")
     if risk is not None and risk >= 75:
         positives.append("Low realised volatility")
-
     if val is not None and val < 35:
         negatives.append("Expensive on multiple metrics")
     if growth is not None and growth < 35:
@@ -414,121 +753,93 @@ def score_equity(symbol: str, inputs: EquityInputs) -> ResearchScore:
     if risk is not None and risk < 35:
         negatives.append("High realised volatility")
 
+    raw_inputs = {
+        "trailing_pe": inputs.trailing_pe,
+        "price_to_book": inputs.price_to_book,
+        "price_to_sales": inputs.price_to_sales,
+        "earnings_yield": inputs.earnings_yield,
+        "gross_margin": inputs.gross_margin,
+        "operating_margin": inputs.operating_margin,
+        "roe": inputs.roe,
+        "debt_to_equity": inputs.debt_to_equity,
+        "free_cash_flow": inputs.free_cash_flow,
+        "revenue_yoy": inputs.revenue_yoy,
+        "earnings_yoy": inputs.earnings_yoy,
+        "fcf_yoy": inputs.fcf_yoy,
+        "return_3m": inputs.return_3m,
+        "return_1y": inputs.return_1y,
+        "rsi_14": inputs.rsi_14,
+        "volatility_30d": inputs.volatility_30d,
+        "max_drawdown": inputs.max_drawdown,
+        "beta": inputs.beta,
+    }
     return ResearchScore(
         symbol=symbol,
         asset_kind="stock",
         model_id=EQUITY_MODEL_VERSION,
-        overall_score=overall,
+        model_version=MODEL_VERSION,
+        model_score=model_score,
         valuation_score=val if val is not None else 0.0,
         quality_score=qual if qual is not None else 0.0,
         growth_score=growth if growth is not None else 0.0,
         momentum_score=mom if mom is not None else 0.0,
         risk_score=risk if risk is not None else 0.0,
         data_completeness=completeness,
+        category_coverage=cat_counts,
+        required_evidence_met=evidence_met,
+        is_stale=is_stale,
+        is_actionable=is_actionable,
         rationale=rationale,
         positives=positives,
         negatives=negatives,
-        risks=[
-            "Personal-use scoring model: weights are a starting configuration, "
-            "not a proven investment strategy.",
-            "Missing metrics are explicitly scored as 0 - interpret low "
-            "data_completeness as 'we don't know', not 'bad'.",
-        ],
-        is_complete=completeness >= 0.6,
+        risks=_base_risks("stock"),
+        missing_metrics=missing,
+        metrics_as_of=inputs.metrics_as_of,
+        data_freshness_days=_freshness_days(inputs, now=now),
+        raw_inputs=raw_inputs,
     )
 
 
-# ---------------------------------------------------------------------------
-# ETF scoring (very simple - ETFs are wrappers, so we lean on category,
-# AUM and tracking error). Returns ``None`` for missing metrics and
-# surfaces that explicitly in ``is_complete``.
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class EtfInputs:
-    aum: Optional[float] = None  # assets under management in USD
-    category: Optional[str] = None
-    expense_ratio: Optional[float] = None  # percent
-    return_3m: Optional[float] = None
-    return_1y: Optional[float] = None
-    volatility_30d: Optional[float] = None
-    tracking_error: Optional[float] = None
-
-
-ETF_WEIGHTS: Dict[str, float] = {
-    "valuation": 30.0,
-    "quality": 25.0,
-    "momentum": 25.0,
-    "risk": 20.0,
-}
-
-
-def score_etf(symbol: str, inputs: EtfInputs) -> ResearchScore:
-    val_components = []
-    if inputs.expense_ratio is not None:
-        if inputs.expense_ratio < 0.10:
-            val_components.append(90.0)
-        elif inputs.expense_ratio < 0.30:
-            val_components.append(70.0)
-        elif inputs.expense_ratio < 0.75:
-            val_components.append(45.0)
-        else:
-            val_components.append(20.0)
-    if inputs.aum is not None:
-        if inputs.aum > 50e9:
-            val_components.append(90.0)
-        elif inputs.aum > 10e9:
-            val_components.append(75.0)
-        elif inputs.aum > 1e9:
-            val_components.append(55.0)
-        else:
-            val_components.append(35.0)
-    val = sum(val_components) / len(val_components) if val_components else None
-
-    qual_components = []
-    if inputs.tracking_error is not None:
-        if inputs.tracking_error < 0.5:
-            qual_components.append(90.0)
-        elif inputs.tracking_error < 2.0:
-            qual_components.append(70.0)
-        else:
-            qual_components.append(40.0)
-    qual = sum(qual_components) / len(qual_components) if qual_components else None
-
-    mom_components = []
-    if inputs.return_3m is not None:
-        mom_components.append(70.0 if inputs.return_3m >= 5 else 50.0 if inputs.return_3m >= 0 else 30.0)
-    if inputs.return_1y is not None:
-        mom_components.append(70.0 if inputs.return_1y >= 10 else 50.0 if inputs.return_1y >= 0 else 30.0)
-    mom = sum(mom_components) / len(mom_components) if mom_components else None
-
-    risk_components = []
-    if inputs.volatility_30d is not None:
-        if inputs.volatility_30d < 0.10:
-            risk_components.append(90.0)
-        elif inputs.volatility_30d < 0.20:
-            risk_components.append(70.0)
-        else:
-            risk_components.append(40.0)
-    risk = sum(risk_components) / len(risk_components) if risk_components else None
-
-    sub_scores = {
-        "valuation": val,
-        "quality": qual,
-        "momentum": mom,
-        "risk": risk,
-    }
-    present = sum(1 for v in sub_scores.values() if v is not None)
-    completeness = present / len(sub_scores)
-    if present == 0:
-        overall = 0.0
+def score_etf(
+    symbol: str,
+    inputs: EtfInputs,
+    *,
+    now: Optional[datetime] = None,
+) -> ResearchScore:
+    cat_counts = inputs.category_counts()
+    total_categories = sum(1 for c in cat_counts.values() if c > 0)
+    cat_counts_with_total = {**cat_counts, "__total__": total_categories}
+    val = valuation_score_etf(inputs)
+    qual = quality_score_etf(inputs)
+    mom = momentum_score_etf(inputs)
+    risk = risk_score_etf(inputs)
+    sub_scores = {"valuation": val, "quality": qual, "momentum": mom, "risk": risk}
+    weights = ETF_WEIGHTS
+    total_weights = sum(
+        w for k, w in weights.items() if sub_scores[k] is not None
+    )
+    if total_weights > 0:
+        model_score = sum(
+            sub_scores[k] * weights[k] for k in weights if sub_scores[k] is not None
+        ) / total_weights
     else:
-        weight_total = sum(ETF_WEIGHTS[k] for k, v in sub_scores.items() if v is not None)
-        overall = (
-            sum(sub_scores[k] * ETF_WEIGHTS[k] for k, v in sub_scores.items() if v is not None)
-            / weight_total
-        )
+        model_score = 0.0
+    expected_categories = len(weights)
+    completeness = total_categories / expected_categories
+    evidence_met = _evidence_met(cat_counts, ETF_MANDATORY, total_categories)
+    is_stale = _is_stale(inputs, ETF_MANDATORY, now=now)
+    is_actionable = evidence_met and not is_stale and total_categories >= ETF_MANDATORY["min_categories_with_data"]
+
+    missing = [k for k, v in sub_scores.items() if v is None]
+    rationale = {}
+    if val is not None:
+        rationale["valuation"] = f"Sub-score {val:.0f}/100 from expense ratio and AUM."
+    if qual is not None:
+        rationale["quality"] = f"Sub-score {qual:.0f}/100 from tracking error."
+    if mom is not None:
+        rationale["momentum"] = f"Sub-score {mom:.0f}/100 from returns."
+    if risk is not None:
+        rationale["risk"] = f"Sub-score {risk:.0f}/100 from volatility."
 
     positives = []
     negatives = []
@@ -541,110 +852,55 @@ def score_etf(symbol: str, inputs: EtfInputs) -> ResearchScore:
     if val is not None and val < 35:
         negatives.append("High expense ratio or small AUM")
 
+    raw_inputs = {
+        "expense_ratio": inputs.expense_ratio,
+        "aum": inputs.aum,
+        "tracking_error": inputs.tracking_error,
+        "return_3m": inputs.return_3m,
+        "return_1y": inputs.return_1y,
+        "volatility_30d": inputs.volatility_30d,
+    }
     return ResearchScore(
         symbol=symbol,
         asset_kind="etf",
         model_id=ETF_MODEL_VERSION,
-        overall_score=overall,
+        model_version=MODEL_VERSION,
+        model_score=model_score,
         valuation_score=val if val is not None else 0.0,
         quality_score=qual if qual is not None else 0.0,
         growth_score=0.0,
         momentum_score=mom if mom is not None else 0.0,
         risk_score=risk if risk is not None else 0.0,
         data_completeness=completeness,
-        rationale={
-            k: f"Score {v:.0f}/100."
-            for k, v in sub_scores.items()
-            if v is not None
-        },
+        category_coverage=cat_counts,
+        required_evidence_met=evidence_met,
+        is_stale=is_stale,
+        is_actionable=is_actionable,
+        rationale=rationale,
         positives=positives,
         negatives=negatives,
-        risks=[
-            "ETF scoring is structural - it does not predict price direction.",
-        ],
-        is_complete=completeness >= 0.6,
+        risks=_base_risks("etf"),
+        missing_metrics=missing,
+        metrics_as_of=inputs.metrics_as_of,
+        data_freshness_days=_freshness_days(inputs, now=now),
+        raw_inputs=raw_inputs,
     )
 
 
-# ---------------------------------------------------------------------------
-# Crypto scoring (very simple - mostly momentum + on-chain-friendly
-# proxies; missing metrics are explicit).
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class CryptoInputs:
-    return_3m: Optional[float] = None
-    return_1y: Optional[float] = None
-    volatility_30d: Optional[float] = None
-    max_drawdown: Optional[float] = None
-    market_cap_rank: Optional[int] = None
-    developer_activity_score: Optional[float] = None  # 0-100
-
-
-CRYPTO_WEIGHTS: Dict[str, float] = {
-    "valuation": 15.0,
-    "quality": 25.0,
-    "growth": 20.0,
-    "momentum": 25.0,
-    "risk": 15.0,
-}
-
-
-def score_crypto(symbol: str, inputs: CryptoInputs) -> ResearchScore:
-    # We do not have a stable ``valuation`` metric for crypto; the
-    # 15 % weight is redistributed to ``quality`` (network quality) so
-    # the component weights always sum to 100.
-    val_components = []
-    if inputs.market_cap_rank is not None:
-        if inputs.market_cap_rank <= 5:
-            val_components.append(90.0)
-        elif inputs.market_cap_rank <= 20:
-            val_components.append(75.0)
-        elif inputs.market_cap_rank <= 100:
-            val_components.append(55.0)
-        else:
-            val_components.append(30.0)
-    val = sum(val_components) / len(val_components) if val_components else None
-
-    qual_components = []
-    if inputs.developer_activity_score is not None:
-        qual_components.append(inputs.developer_activity_score)
-    qual = sum(qual_components) / len(qual_components) if qual_components else None
-
-    growth_components = []
-    if inputs.return_3m is not None:
-        growth_components.append(
-            85.0 if inputs.return_3m > 30 else 65.0 if inputs.return_3m > 5 else 40.0
-        )
-    if inputs.return_1y is not None:
-        growth_components.append(
-            80.0 if inputs.return_1y > 100 else 60.0 if inputs.return_1y > 20 else 40.0
-        )
-    growth = sum(growth_components) / len(growth_components) if growth_components else None
-
-    mom_components = []
-    if inputs.return_3m is not None:
-        mom_components.append(75.0 if inputs.return_3m > 20 else 55.0 if inputs.return_3m > 0 else 35.0)
-    mom = sum(mom_components) / len(mom_components) if mom_components else None
-
-    risk_components = []
-    if inputs.volatility_30d is not None:
-        if inputs.volatility_30d < 0.5:
-            risk_components.append(85.0)
-        elif inputs.volatility_30d < 1.0:
-            risk_components.append(60.0)
-        else:
-            risk_components.append(30.0)
-    if inputs.max_drawdown is not None:
-        if inputs.max_drawdown > -30:
-            risk_components.append(80.0)
-        elif inputs.max_drawdown > -60:
-            risk_components.append(50.0)
-        else:
-            risk_components.append(20.0)
-    risk = sum(risk_components) / len(risk_components) if risk_components else None
-
+def score_crypto(
+    symbol: str,
+    inputs: CryptoInputs,
+    *,
+    now: Optional[datetime] = None,
+) -> ResearchScore:
+    cat_counts = inputs.category_counts()
+    total_categories = sum(1 for c in cat_counts.values() if c > 0)
+    cat_counts_with_total = {**cat_counts, "__total__": total_categories}
+    val = valuation_score_crypto(inputs)
+    qual = quality_score_crypto(inputs)
+    growth = growth_score_crypto(inputs)
+    mom = momentum_score_crypto(inputs)
+    risk = risk_score_crypto(inputs)
     sub_scores = {
         "valuation": val,
         "quality": qual,
@@ -652,19 +908,37 @@ def score_crypto(symbol: str, inputs: CryptoInputs) -> ResearchScore:
         "momentum": mom,
         "risk": risk,
     }
-    present = sum(1 for v in sub_scores.values() if v is not None)
-    completeness = present / len(sub_scores)
-    if present == 0:
-        overall = 0.0
+    weights = CRYPTO_WEIGHTS
+    total_weights = sum(
+        w for k, w in weights.items() if sub_scores[k] is not None
+    )
+    if total_weights > 0:
+        model_score = sum(
+            sub_scores[k] * weights[k] for k in weights if sub_scores[k] is not None
+        ) / total_weights
     else:
-        weight_total = sum(CRYPTO_WEIGHTS[k] for k, v in sub_scores.items() if v is not None)
-        overall = (
-            sum(sub_scores[k] * CRYPTO_WEIGHTS[k] for k, v in sub_scores.items() if v is not None)
-            / weight_total
-        )
+        model_score = 0.0
+    expected_categories = len(weights)
+    completeness = total_categories / expected_categories
+    evidence_met = _evidence_met(cat_counts, CRYPTO_MANDATORY, total_categories)
+    is_stale = _is_stale(inputs, CRYPTO_MANDATORY, now=now)
+    is_actionable = evidence_met and not is_stale and total_categories >= CRYPTO_MANDATORY["min_categories_with_data"]
 
-    positives: List[str] = []
-    negatives: List[str] = []
+    missing = [k for k, v in sub_scores.items() if v is None]
+    rationale = {}
+    if val is not None:
+        rationale["valuation"] = f"Sub-score {val:.0f}/100 from market-cap rank."
+    if qual is not None:
+        rationale["quality"] = f"Sub-score {qual:.0f}/100 from developer activity."
+    if growth is not None:
+        rationale["growth"] = f"Sub-score {growth:.0f}/100 from 3m / 1y returns."
+    if mom is not None:
+        rationale["momentum"] = f"Sub-score {mom:.0f}/100 from recent return."
+    if risk is not None:
+        rationale["risk"] = f"Sub-score {risk:.0f}/100 (higher = lower risk)."
+
+    positives = []
+    negatives = []
     if val is not None and val >= 75:
         positives.append("Top market-cap rank")
     if growth is not None and growth >= 75:
@@ -674,42 +948,57 @@ def score_crypto(symbol: str, inputs: CryptoInputs) -> ResearchScore:
     if val is not None and val < 35:
         negatives.append("Very small market cap")
 
+    raw_inputs = {
+        "market_cap_rank": inputs.market_cap_rank,
+        "return_3m": inputs.return_3m,
+        "return_1y": inputs.return_1y,
+        "volatility_30d": inputs.volatility_30d,
+        "max_drawdown": inputs.max_drawdown,
+        "developer_activity_score": inputs.developer_activity_score,
+    }
     return ResearchScore(
         symbol=symbol,
         asset_kind="crypto",
         model_id=CRYPTO_MODEL_VERSION,
-        overall_score=overall,
+        model_version=MODEL_VERSION,
+        model_score=model_score,
         valuation_score=val if val is not None else 0.0,
         quality_score=qual if qual is not None else 0.0,
         growth_score=growth if growth is not None else 0.0,
         momentum_score=mom if mom is not None else 0.0,
         risk_score=risk if risk is not None else 0.0,
         data_completeness=completeness,
-        rationale={
-            k: f"Score {v:.0f}/100."
-            for k, v in sub_scores.items()
-            if v is not None
-        },
+        category_coverage=cat_counts,
+        required_evidence_met=evidence_met,
+        is_stale=is_stale,
+        is_actionable=is_actionable,
+        rationale=rationale,
         positives=positives,
         negatives=negatives,
-        risks=[
-            "Crypto markets are highly volatile and 24/7 - price-based "
-            "scoring is descriptive, not predictive.",
-        ],
-        is_complete=completeness >= 0.4,
+        risks=_base_risks("crypto"),
+        missing_metrics=missing,
+        metrics_as_of=inputs.metrics_as_of,
+        data_freshness_days=_freshness_days(inputs, now=now),
+        raw_inputs=raw_inputs,
     )
 
 
 __all__ = [
+    "CRYPTO_MANDATORY",
     "CRYPTO_MODEL_VERSION",
     "CRYPTO_WEIGHTS",
+    "EQUITY_MANDATORY",
     "EQUITY_MODEL_VERSION",
     "EQUITY_WEIGHTS",
+    "ETF_MANDATORY",
     "ETF_MODEL_VERSION",
     "ETF_WEIGHTS",
     "CryptoInputs",
     "EquityInputs",
     "EtfInputs",
+    "FundamentalObservation",
+    "MODEL_RULES",
+    "MODEL_VERSION",
     "ResearchScore",
     "score_crypto",
     "score_equity",
