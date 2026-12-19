@@ -6,9 +6,12 @@ without leaking provider-specific shapes to the rest of the app.
 Every concrete provider should:
   - implement :meth:`get_quote` / :meth:`get_history`;
   - mark :attr:`Quote.data_kind` honestly (``live``, ``delayed``,
-    ``historical``, ``last_known_good``, ``unavailable``);
+    ``last_known_good``, ``historical``, ``unavailable``);
   - raise :class:`ProviderError` for transport or schema failures;
-  - raise :class:`RateLimitedError` when the upstream signals throttling.
+  - raise :class:`RateLimitedError` when the upstream signals throttling;
+  - restrict itself to assets it actually supports via
+    :meth:`supported_kinds`; the registry rejects mismatches at the
+    boundary.
 """
 
 from __future__ import annotations
@@ -201,16 +204,24 @@ def is_quote_fresh(quote: Quote, *, now: Optional[datetime] = None) -> bool:
 
 
 def is_us_market_open(now: Optional[datetime] = None) -> bool:
-    """Approximate US equity market hours: Mon-Fri 09:30-16:00 ET."""
+    """Approximate US equity market hours: Mon-Fri 09:30-16:00 America/New_York.
+
+    Daylight saving is honoured via :mod:`zoneinfo` (Python 3.9+).
+    US market holidays (e.g. Thanksgiving, Christmas, Independence Day)
+    are **not** honoured - this helper reports "open" on those days.
+    For personal-use monitoring this is an acceptable approximation;
+    price feeds already carry the closed-day's last trade so a holiday
+    "open" classification just means the dashboard labels the quote
+    ``delayed`` rather than ``live`` even when an upstream returns a
+    sub-second observation.
+    """
+    from zoneinfo import ZoneInfo
+
     now = now or datetime.now(timezone.utc)
-    # Convert UTC -> ET (UTC-5 EST / UTC-4 EDT); we use UTC-5 for simplicity
-    # since exact DST handling would need a tz library we haven't shipped.
-    et_hour = (now.hour - 5) % 24
-    weekday = now.weekday()
+    ny = now.astimezone(ZoneInfo("America/New_York"))
+    weekday = ny.weekday()
     if weekday >= 5:
         return False
-    if et_hour < 9 or et_hour >= 16:
-        return False
-    if et_hour == 9 and now.minute < 30:
-        return False
-    return True
+    open_at = ny.replace(hour=9, minute=30, second=0, microsecond=0)
+    close_at = ny.replace(hour=16, minute=0, second=0, microsecond=0)
+    return open_at <= ny < close_at

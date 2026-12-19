@@ -18,7 +18,11 @@ from monitor.providers.crypto_map import (
     refresh_known_coins,
     resolve_coingecko_id,
 )
-from monitor.providers.registry import ProviderRegistry, list_provider_names
+from monitor.providers.registry import (
+    ProviderRegistry,
+    list_provider_names,
+    validate_provider_selection,
+)
 
 __all__ = [
     "DEFAULT_TICKER_MAP",
@@ -37,4 +41,5 @@ __all__ = [
     "quote_to_dict",
     "refresh_known_coins",
     "resolve_coingecko_id",
+    "validate_provider_selection",
 ]

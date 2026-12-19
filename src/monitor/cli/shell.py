@@ -20,8 +20,21 @@ from typing import List
 from monitor.core.logging import configure_logging
 from monitor.core.types import AssetKind
 from monitor.providers.base import ProviderError
-from monitor.providers.registry import ProviderRegistry
+from monitor.providers.registry import ProviderRegistry, validate_provider_selection
 from monitor.storage import database as db
+
+
+DEFAULT_DEMO_WATCHLIST = [
+    ("NVDA",  "stock",  "NVIDIA",                 "USD"),
+    ("AMD",   "stock",  "Advanced Micro Devices", "USD"),
+    ("MSFT",  "stock",  "Microsoft",             "USD"),
+    ("GOOGL", "stock",  "Alphabet Class A",      "USD"),
+    ("AVGO",  "stock",  "Broadcom",              "USD"),
+    ("TSM",   "stock",  "TSMC",                  "USD"),
+    ("COIN:bitcoin", "crypto", "Bitcoin",  "USD"),
+    ("COIN:ethereum", "crypto", "Ethereum", "USD"),
+    ("COIN:solana",  "crypto", "Solana",  "USD"),
+]
 
 
 def _add(parser: argparse._SubParsersAction) -> None:
@@ -62,7 +75,8 @@ def _alert(parser: argparse._SubParsersAction) -> None:
     p.add_argument("--direction", default=None)
     p.add_argument("--mode", default="recurring", choices=["recurring", "one_time"])
     p.add_argument("--period", type=int, default=None)
-    p.add_argument("--notify-on-create", action="store_true")
+    p.add_argument("--notify-on-create", action="store_true", default=True, help="default: fire if condition already satisfied at creation time")
+    p.add_argument("--no-notify-on-create", dest="notify_on_create", action="store_false", help="do NOT fire if condition already satisfied at creation time")
     p.set_defaults(func=_cmd_alert)
 
 
@@ -110,6 +124,28 @@ def _notify_test(parser: argparse._SubParsersAction) -> None:
     p.set_defaults(func=_cmd_notify_test)
 
 
+def _prune(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "prune-observations",
+        help="delete price_observations older than N days (default 7)",
+    )
+    p.add_argument("--days", type=int, default=7)
+    p.set_defaults(func=_cmd_prune)
+
+
+def _default_watchlist(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "default-watchlist",
+        help="add a small demonstration watchlist (NVDA, AMD, MSFT, GOOGL, AVGO, TSM, BTC, ETH, SOL)",
+    )
+    p.set_defaults(func=_cmd_default_watchlist)
+
+
+def _schema(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser("schema-info", help="print the schema version and table inventory")
+    p.set_defaults(func=_cmd_schema)
+
+
 def main(argv: List[str] | None = None) -> int:
     configure_logging()
     parser = argparse.ArgumentParser("monitor-cli")
@@ -117,6 +153,7 @@ def main(argv: List[str] | None = None) -> int:
     for fn in (
         _add, _list, _remove, _quote, _alert, _alerts_list, _alert_disable,
         _alert_enable, _alert_delete, _position, _worker, _notify_test,
+        _prune, _default_watchlist, _schema,
     ):
         fn(sub)
     args = parser.parse_args(argv)
@@ -125,6 +162,12 @@ def main(argv: List[str] | None = None) -> int:
 
 def _cmd_add(args: argparse.Namespace) -> int:
     kind = AssetKind(args.kind) if args.kind else AssetKind.from_symbol(args.symbol)
+    if args.provider:
+        try:
+            validate_provider_selection(kind.value, args.provider)
+        except ProviderError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     item = db.add_to_watchlist(
         args.symbol, kind, display_name=args.name, note=args.note,
         quote_currency=args.currency, preferred_provider=args.provider,
@@ -139,7 +182,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         marker = "*" if it.active else "."
         print(
             f"{marker} {it.symbol:<14} {it.asset_kind:<8} {it.quote_currency:<5} "
-            f"{it.preferred_provider or '(auto)':<10} {it.display_name or ''}"
+            f"{(it.preferred_provider or '(auto)'):<10} {it.display_name or ''}"
         )
     return 0
 
@@ -158,6 +201,9 @@ def _cmd_quote(args: argparse.Namespace) -> int:
     except ProviderError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if q.price is None:
+        print(f"{q.symbol} unavailable source={q.source}")
+        return 0
     print(
         f"{q.symbol} {q.price} {q.currency} ({q.change_percent:+.2f}%) "
         f"source={q.source} kind={q.data_kind} valid={q.is_valid_price()}"
@@ -182,7 +228,8 @@ def _cmd_alert(args: argparse.Namespace) -> int:
         return 1
     print(
         f"alert #{rule.id} {rule.item.symbol} {rule.kind} {rule.direction} "
-        f"thr={rule.threshold} mode={rule.mode} period={rule.period_seconds}"
+        f"thr={rule.threshold} mode={rule.mode} period={rule.period_seconds} "
+        f"notify_on_create={rule.notify_on_create}"
     )
     return 0
 
@@ -254,13 +301,22 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     from monitor.worker import MonitorWorker
 
     worker = MonitorWorker()
-    if not worker.start():
+    if not worker.start(background=not args.once):
         print("another worker is already running", file=sys.stderr)
         return 1
     if args.once:
-        worker._poll_round(db.list_watchlist(active_only=True))
-        worker.stop()
+        # ``--once`` runs a single poll round on the calling thread and
+        # exits. The dispatcher thread is not started so no background
+        # and manual polls can overlap.
+        try:
+            from monitor.storage import database as db
+
+            items = db.list_watchlist(active_only=True)
+            worker._poll_round(items)
+        finally:
+            worker.stop()
         return 0
+
     import signal
     import time
 
@@ -291,8 +347,38 @@ def _cmd_notify_test(args: argparse.Namespace) -> int:
         return 2
     results = d.notify("Monitor System test", "If you can read this, your channel works.")
     for r in results:
+        # ``target`` is the safe destination_id - never the URL.
         print(f"{r.target}: success={r.success} error={r.error}")
     return 0 if any(r.success for r in results) else 3
+
+
+def _cmd_prune(args: argparse.Namespace) -> int:
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
+    removed = db.prune_observations(older_than=cutoff)
+    print(f"removed {removed} observations older than {args.days} days")
+    return 0
+
+
+def _cmd_default_watchlist(args: argparse.Namespace) -> int:
+    for symbol, kind, name, currency in DEFAULT_DEMO_WATCHLIST:
+        db.add_to_watchlist(symbol, AssetKind(kind), display_name=name, quote_currency=currency)
+    print(f"added {len(DEFAULT_DEMO_WATCHLIST)} demonstration symbols to the watchlist")
+    return 0
+
+
+def _cmd_schema(args: argparse.Namespace) -> int:
+    print(f"schema_version={db.SCHEMA_VERSION}")
+    with db.session_scope() as s:
+        from sqlalchemy import text
+
+        rows = s.execute(
+            text("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        ).fetchall()
+        for r in rows:
+            print(f"table={r[0]}")
+    return 0
 
 
 if __name__ == "__main__":

@@ -55,7 +55,22 @@ class YahooFinanceProvider(MarketDataProvider):
     def get_quote(self, symbol: str, kind: AssetKind) -> Quote:
         sym = self.normalise_symbol(symbol)
         params = {"range": "5d", "interval": "1d"}
-        payload = self._chart_request(sym, params)
+        try:
+            payload = self._chart_request(sym, params)
+        except ProviderError:
+            # Upstream genuinely failed for this symbol: surface an
+            # unavailable quote (price=None) rather than fabricating a
+            # zero or last-known-good value.
+            return Quote(
+                symbol=sym,
+                asset_kind=kind,
+                price=None,
+                currency="USD",
+                source=self.name,
+                data_kind="unavailable",
+                timestamp=None,
+                metadata={"error": "no upstream data"},
+            )
 
         result = payload["chart"]["result"][0]
         meta = result.get("meta") or {}
@@ -66,15 +81,14 @@ class YahooFinanceProvider(MarketDataProvider):
             else None
         )
 
-        price = float(meta.get("regularMarketPrice") or 0.0)
+        price_raw = meta.get("regularMarketPrice")
+        price_present = isinstance(price_raw, (int, float)) and price_raw > 0
+        price = float(price_raw) if price_present else None
         change = meta.get("regularMarketChange")
         change_percent = meta.get("regularMarketChangePercent")
         market_open = is_us_market_open()
 
-        # Yahoo returns the last *traded* price even outside market hours,
-        # so we mark ``data_kind`` honestly: "delayed" if the market is
-        # closed (last close is at most 15 min old), otherwise "live".
-        if price <= 0:
+        if not price_present:
             data_kind = "unavailable"
         elif market_open:
             data_kind = "live"

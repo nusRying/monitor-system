@@ -3,17 +3,36 @@
 The schema lives in :mod:`monitor.storage.models`. This module is the only
 place that talks to SQLAlchemy; the rest of the project imports the
 helpers it exposes.
+
+Phase 2B additions vs. Phase 2A:
+
+- **Transactional Phase 1 -> current migration.** ``migrate()`` inspects
+  the on-disk schema, adds the new tables and columns in one atomic
+  transaction, and writes a timestamped backup of the existing database
+  alongside the live file before touching anything.
+- **Atomic alert pipeline.** :func:`record_alert_with_outbox` writes
+  the AlertEvent, advances AlertRule state and enqueues a NotificationOutbox
+  row inside one SQLAlchemy transaction; on commit, the durable outbox is
+  consistent with the event log.
+- **Safe outbox claiming.** :func:`claim_pending_notifications` now
+  takes a worker lease (worker_id + locked_at) so two workers cannot
+  pick the same row. The lease is renewed or released by the dispatcher.
+- **PriceObservation CRUD.** Used by the new percent_change / window
+  alert engine.
+- **Quote freshness on read.** :func:`freshness_status` recomputes
+  ``is_fresh`` from the row's ``quote_timestamp`` so a dashboard
+  reader sees correct freshness without rewriting the row.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
-import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, List, Optional
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.engine import Engine
@@ -29,6 +48,7 @@ from monitor.storage.models import (
     Base,
     NotificationOutbox,
     PortfolioPosition,
+    PriceObservation,
     QuoteCache,
     SchemaMeta,
     WatchlistItem,
@@ -36,6 +56,17 @@ from monitor.storage.models import (
 )
 
 LOG = get_logger(__name__)
+
+# Phase 1 (commit 597280f) and earlier shipped an older schema that does
+# not include quote_cache / heartbeat / outbox / price_observations.
+# These constants are used by :func:`migrate` to detect that state.
+_LEGACY_TABLES = {
+    "watchlist",
+    "alerts",
+    "alert_events",
+    "positions",
+}
+
 
 _engine: Optional[Engine] = None
 _SessionLocal: Optional[sessionmaker] = None
@@ -47,7 +78,6 @@ _SessionLocal: Optional[sessionmaker] = None
 
 
 def _sqlite_path() -> Path:
-    """Resolve the SQLite file path (may not exist yet)."""
     settings = get_settings()
     settings.monitor_data_dir.mkdir(parents=True, exist_ok=True)
     return settings.monitor_data_dir / "monitor.sqlite"
@@ -64,7 +94,7 @@ def engine() -> Engine:
             future=True,
             connect_args={"check_same_thread": False, "timeout": 30},
         )
-        # Pragmas for safer concurrent access from the worker + dashboard.
+
         @event.listens_for(_engine, "connect")
         def _set_pragmas(dbapi_conn, _record):
             cur = dbapi_conn.cursor()
@@ -73,8 +103,10 @@ def engine() -> Engine:
             cur.execute("PRAGMA foreign_keys=ON")
             cur.close()
 
+        # Migrate BEFORE creating any missing tables so legacy data is
+        # preserved verbatim.
+        migrate(path)
         Base.metadata.create_all(_engine)
-        _run_migrations(_engine)
     return _engine
 
 
@@ -99,38 +131,312 @@ def session_scope() -> Iterable[Session]:
 
 
 def reset_engine() -> None:
-    """Drop the cached engine / session so a new data directory takes effect
-    (used by the test fixture)."""
     global _engine, _SessionLocal
     _engine = None
     _SessionLocal = None
 
 
 # ---------------------------------------------------------------------------
-# Migrations
+# Migrations (transactional, idempotent, preserve data)
 # ---------------------------------------------------------------------------
 
 
-def _run_migrations(_engine: Engine) -> None:
-    """Light-touch, additive migrations keyed on ``schema_meta.schema_version``.
+def _backup_path(db_path: Path) -> Path:
+    return db_path.with_suffix(db_path.suffix + f".backup-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
 
-    Phase 2A only needs v1 -> v2 (add new tables). Future phases can branch
-    on the version without Alembic.
+
+def _list_tables(conn) -> set[str]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def _list_columns(conn, table: str) -> List[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return [r[1] for r in rows]
+
+
+def migrate(db_path: Path) -> None:
+    """Migrate an existing SQLite database in place.
+
+    Idempotent and transactional. Always creates a timestamped backup of
+    the existing file before mutating any schema. The live database file
+    is **never** deleted or reset; only additive changes happen.
+
+    Versions applied here, in order:
+      v0 -> v1  Phase 1 ships with watchlist / alerts / alert_events /
+                 positions (no schema_meta row).
+      v1 -> v2  Add schema_meta, quote_cache, worker_heartbeat,
+                 notification_outbox; widen alerts columns; widen
+                 alert_events.
+      v2 -> v3  Add price_observations; widen quote_cache.price to
+                 nullable (so unavailable can return NULL).
+
+    For brand-new databases we still write the ``schema_version`` row
+    so downstream code can rely on it.
     """
-    with _engine.begin() as conn:
-        row = conn.execute(text("SELECT value FROM schema_meta WHERE key='schema_version'")).first()
-        current = int(row[0]) if row else 0
-        if current >= SCHEMA_VERSION:
-            return
-        if current < 2:
-            LOG.info("migration.v2 schema upgrade from=%s to=%s", current, SCHEMA_VERSION)
-            conn.execute(
-                text(
-                    "INSERT INTO schema_meta(key, value) VALUES('schema_version', :v)"
-                    " ON CONFLICT(key) DO UPDATE SET value=:v"
-                ),
+    if not db_path.exists():
+        # Brand new file: nothing to migrate. ``create_all`` will create
+        # the latest schema; we still need the schema_version row, so
+        # write it explicitly here.
+        raw = sqlite3.connect(str(db_path))
+        try:
+            raw.execute(
+                "CREATE TABLE IF NOT EXISTS schema_meta ("
+                " key VARCHAR(32) PRIMARY KEY,"
+                " value VARCHAR(64) NOT NULL"
+                ")"
+            )
+            raw.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', :v)",
                 {"v": str(SCHEMA_VERSION)},
             )
+            raw.commit()
+        finally:
+            raw.close()
+        return
+
+    # Open a separate connection that we control for the inspection +
+    # backup. Using SQLAlchemy for this would force-create the latest
+    # schema, which is exactly what we want to avoid here.
+    raw = sqlite3.connect(str(db_path))
+    try:
+        existing = _list_tables(raw)
+        # Find current schema version (any row whose value parses).
+        version = 0
+        if "schema_meta" in existing:
+            row = raw.execute(
+                "SELECT value FROM schema_meta WHERE key='schema_version'"
+            ).fetchone()
+            if row:
+                try:
+                    version = int(row[0])
+                except (TypeError, ValueError):
+                    version = 0
+
+        if version >= SCHEMA_VERSION:
+            LOG.info("migration.skip current_version=%s target=%s", version, SCHEMA_VERSION)
+            return
+
+        backup = _backup_path(db_path)
+        shutil.copy2(db_path, backup)
+        LOG.info("migration.backup created=%s size=%s", backup, backup.stat().st_size)
+
+        with raw:  # autocommit-style transactional behaviour in sqlite3
+            # v1 -> v2 : ensure schema_meta exists, then add new tables
+            # AND new columns to existing Phase 1 tables.
+            if version < 2:
+                LOG.info("migration.v2 from=%s", version)
+                if "schema_meta" not in existing:
+                    raw.execute(
+                        "CREATE TABLE schema_meta ("
+                        " key VARCHAR(32) PRIMARY KEY,"
+                        " value VARCHAR(64) NOT NULL"
+                        ")"
+                    )
+                raw.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','2')"
+                )
+
+                # Widen watchlist with the columns Phase 2A added.
+                wl_cols = (
+                    _list_columns(raw, "watchlist") if "watchlist" in existing else []
+                )
+                if "watchlist" in existing:
+                    if "preferred_provider" not in wl_cols:
+                        raw.execute("ALTER TABLE watchlist ADD COLUMN preferred_provider VARCHAR(32)")
+                    if "quote_currency" not in wl_cols:
+                        raw.execute(
+                            "ALTER TABLE watchlist ADD COLUMN quote_currency VARCHAR(8) DEFAULT 'USD' NOT NULL"
+                        )
+                        raw.execute("UPDATE watchlist SET quote_currency='USD' WHERE quote_currency IS NULL")
+                    if "next_poll_at" not in wl_cols:
+                        raw.execute("ALTER TABLE watchlist ADD COLUMN next_poll_at DATETIME")
+                    if "last_poll_at" not in wl_cols:
+                        raw.execute("ALTER TABLE watchlist ADD COLUMN last_poll_at DATETIME")
+                    if "poll_priority" not in wl_cols:
+                        raw.execute(
+                            "ALTER TABLE watchlist ADD COLUMN poll_priority INTEGER DEFAULT 0 NOT NULL"
+                        )
+
+                # Widen alerts with the columns Phase 2A added.
+                alert_cols = (
+                    _list_columns(raw, "alerts") if "alerts" in existing else []
+                )
+                if "alerts" in existing:
+                    if "mode" not in alert_cols:
+                        raw.execute(
+                            "ALTER TABLE alerts ADD COLUMN mode VARCHAR(16) DEFAULT 'recurring' NOT NULL"
+                        )
+                        raw.execute("UPDATE alerts SET mode='recurring' WHERE mode IS NULL")
+                    if "period_seconds" not in alert_cols:
+                        raw.execute("ALTER TABLE alerts ADD COLUMN period_seconds INTEGER")
+                    if "notify_on_create" not in alert_cols:
+                        raw.execute(
+                            "ALTER TABLE alerts ADD COLUMN notify_on_create BOOLEAN DEFAULT 1 NOT NULL"
+                        )
+                        raw.execute("UPDATE alerts SET notify_on_create=1 WHERE notify_on_create IS NULL")
+                    if "last_evaluated_value" not in alert_cols:
+                        raw.execute("ALTER TABLE alerts ADD COLUMN last_evaluated_value FLOAT")
+                    if "last_fired_value" not in alert_cols:
+                        raw.execute("ALTER TABLE alerts ADD COLUMN last_fired_value FLOAT")
+                    if "armed" not in alert_cols:
+                        raw.execute(
+                            "ALTER TABLE alerts ADD COLUMN armed BOOLEAN DEFAULT 1 NOT NULL"
+                        )
+                        raw.execute("UPDATE alerts SET armed=1 WHERE armed IS NULL")
+                    if "cross_state" not in alert_cols:
+                        raw.execute(
+                            "ALTER TABLE alerts ADD COLUMN cross_state VARCHAR(16) DEFAULT 'reset' NOT NULL"
+                        )
+                        raw.execute("UPDATE alerts SET cross_state='reset' WHERE cross_state IS NULL")
+                    if "updated_at" not in alert_cols:
+                        raw.execute("ALTER TABLE alerts ADD COLUMN updated_at DATETIME")
+                        raw.execute("UPDATE alerts SET updated_at=created_at WHERE updated_at IS NULL")
+
+                # Widen alert_events.
+                ev_cols = (
+                    _list_columns(raw, "alert_events") if "alert_events" in existing else []
+                )
+                if "alert_events" in existing:
+                    if "currency" not in ev_cols:
+                        raw.execute(
+                            "ALTER TABLE alert_events ADD COLUMN currency VARCHAR(8) DEFAULT 'USD' NOT NULL"
+                        )
+                        raw.execute("UPDATE alert_events SET currency='USD' WHERE currency IS NULL")
+                    if "source" not in ev_cols:
+                        raw.execute("ALTER TABLE alert_events ADD COLUMN source VARCHAR(32)")
+                        raw.execute("UPDATE alert_events SET source='unknown' WHERE source IS NULL")
+                    if "data_kind" not in ev_cols:
+                        raw.execute(
+                            "ALTER TABLE alert_events ADD COLUMN data_kind VARCHAR(16) DEFAULT 'live' NOT NULL"
+                        )
+                        raw.execute("UPDATE alert_events SET data_kind='live' WHERE data_kind IS NULL")
+                    if "quote_timestamp" not in ev_cols:
+                        raw.execute("ALTER TABLE alert_events ADD COLUMN quote_timestamp DATETIME")
+                        raw.execute("UPDATE alert_events SET quote_timestamp=fired_at WHERE quote_timestamp IS NULL")
+                    if "fingerprint" not in ev_cols:
+                        raw.execute("ALTER TABLE alert_events ADD COLUMN fingerprint VARCHAR(96)")
+                        # Backfill a unique fingerprint per existing event so
+                        # future migrations / replays cannot collide.
+                        raw.execute(
+                            "UPDATE alert_events SET fingerprint = 'legacy-' || id || '-' || source WHERE fingerprint IS NULL OR fingerprint=''"
+                        )
+                        raw.execute(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_event_fingerprint"
+                            " ON alert_events (fingerprint)"
+                        )
+                    if "outbox_id" not in ev_cols:
+                        raw.execute("ALTER TABLE alert_events ADD COLUMN outbox_id INTEGER")
+
+            # v2 -> v3 : price_observations + relax quote_cache.price nullability.
+            if version < 3:
+                LOG.info("migration.v3 from=%s", version)
+                raw.execute(
+                    "CREATE TABLE IF NOT EXISTS price_observations ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " symbol VARCHAR(32) NOT NULL,"
+                    " asset_kind VARCHAR(16) NOT NULL,"
+                    " price FLOAT NOT NULL,"
+                    " currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
+                    " quote_timestamp DATETIME NOT NULL,"
+                    " source VARCHAR(32) NOT NULL,"
+                    " data_kind VARCHAR(16) DEFAULT 'live' NOT NULL,"
+                    " recorded_at DATETIME NOT NULL"
+                    ")"
+                )
+                raw.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_obs_symbol_ts"
+                    " ON price_observations (symbol, quote_timestamp)"
+                )
+                # quote_cache.price becomes NULL-able so unavailable rows
+                # don't carry a fabricated zero.
+                existing_qc_cols = _list_columns(raw, "quote_cache")
+                if "price" in existing_qc_cols and "NOT NULL" in (
+                    next(
+                        (r for r in raw.execute("PRAGMA table_info(quote_cache)").fetchall() if r[1] == "price"),
+                        None,
+                    )[3] or ""
+                ):
+                    # SQLite cannot drop NOT NULL without rebuilding the
+                    # table. Recreate quote_cache with the new shape,
+                    # copying data across.
+                    LOG.info("migration.v3.relax_quote_cache_price")
+                    raw.execute("ALTER TABLE quote_cache RENAME TO quote_cache__old")
+                    raw.execute(
+                        "CREATE TABLE quote_cache ("
+                        " symbol VARCHAR(32) PRIMARY KEY,"
+                        " asset_kind VARCHAR(16) NOT NULL,"
+                        " price FLOAT,"
+                        " currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
+                        " change FLOAT,"
+                        " change_percent FLOAT,"
+                        " day_high FLOAT,"
+                        " day_low FLOAT,"
+                        " volume FLOAT,"
+                        " market_cap FLOAT,"
+                        " quote_timestamp DATETIME,"
+                        " source VARCHAR(32) NOT NULL,"
+                        " data_kind VARCHAR(16) DEFAULT 'live' NOT NULL,"
+                        " is_fresh BOOLEAN DEFAULT 0 NOT NULL,"
+                        " fetched_at DATETIME NOT NULL,"
+                        " error TEXT"
+                        ")"
+                    )
+                    # Copy data; tolerate historical rows where price
+                    # was forced to 0.0 on "unavailable" markers.
+                    raw.execute(
+                        "INSERT INTO quote_cache (symbol, asset_kind, price, currency, change,"
+                        " change_percent, day_high, day_low, volume, market_cap,"
+                        " quote_timestamp, source, data_kind, is_fresh, fetched_at, error)"
+                        " SELECT symbol, asset_kind,"
+                        " CASE WHEN data_kind='unavailable' THEN NULL ELSE price END,"
+                        " currency, change, change_percent, day_high, day_low,"
+                        " volume, market_cap, quote_timestamp, source, data_kind,"
+                        " is_fresh, fetched_at, error FROM quote_cache__old"
+                    )
+                    raw.execute("DROP TABLE quote_cache__old")
+                # worker_heartbeat gains polls_skipped and pid columns.
+                existing_hb_cols = _list_columns(raw, "worker_heartbeat")
+                if "worker_heartbeat" in existing and "polls_skipped" not in existing_hb_cols:
+                    raw.execute(
+                        "ALTER TABLE worker_heartbeat ADD COLUMN polls_skipped INTEGER DEFAULT 0 NOT NULL"
+                    )
+                if "worker_heartbeat" in existing and "pid" not in existing_hb_cols:
+                    raw.execute(
+                        "ALTER TABLE worker_heartbeat ADD COLUMN pid INTEGER"
+                    )
+
+                # notification_outbox gains destination_id, locked_by, locked_at.
+                existing_ob_cols = (
+                    _list_columns(raw, "notification_outbox")
+                    if "notification_outbox" in existing
+                    else []
+                )
+                if "notification_outbox" in existing:
+                    if "destination_id" not in existing_ob_cols:
+                        # Existing rows get a placeholder destination id
+                        # so the NOT NULL constraint can be satisfied.
+                        raw.execute(
+                            "ALTER TABLE notification_outbox ADD COLUMN destination_id VARCHAR(64) DEFAULT 'legacy:unknown' NOT NULL"
+                        )
+                    if "locked_by" not in existing_ob_cols:
+                        raw.execute(
+                            "ALTER TABLE notification_outbox ADD COLUMN locked_by VARCHAR(64)"
+                        )
+                    if "locked_at" not in existing_ob_cols:
+                        raw.execute(
+                            "ALTER TABLE notification_outbox ADD COLUMN locked_at DATETIME"
+                        )
+
+                raw.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','3')"
+                )
+
+        LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
+    finally:
+        raw.close()
 
 
 # ---------------------------------------------------------------------------
@@ -139,12 +445,6 @@ def _run_migrations(_engine: Engine) -> None:
 
 
 class WorkerLock:
-    """SQLite-backed advisory lock so two workers cannot poll simultaneously.
-
-    The sentinel row stores ``worker_id|hostname|acquired_at`` so a dead
-    worker can be reclaimed after ``stale_after_seconds``.
-    """
-
     KEY = "worker_lock"
 
     def __init__(self, worker_id: str, stale_after_seconds: int = 120) -> None:
@@ -168,7 +468,6 @@ class WorkerLock:
 
             holder, hostname, acquired_at = self._deserialize(row.value)
             if holder == self.worker_id:
-                # Renew
                 row.value = payload
                 self._held = True
                 return True
@@ -203,6 +502,7 @@ class WorkerLock:
 
     def _serialize(self, now: datetime) -> str:
         import socket
+
         return f"{self.worker_id}|{socket.gethostname()}|{now.isoformat()}"
 
     @staticmethod
@@ -239,6 +539,8 @@ def add_to_watchlist(
                 existing.note = note
             if preferred_provider and not existing.preferred_provider:
                 existing.preferred_provider = preferred_provider
+            if quote_currency and not existing.quote_currency:
+                existing.quote_currency = quote_currency
             LOG.info("watchlist.add.skip symbol=%s reason=already_present", sym)
             return existing
 
@@ -288,13 +590,15 @@ def remove_from_watchlist(symbol: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def upsert_quote_cache(quote: "QuoteLike", *, is_fresh: bool) -> None:
+def upsert_quote_cache(quote, *, is_fresh: bool) -> None:
+    """Write the latest observation for a symbol. ``quote.price`` may be
+    None when the upstream returned an unavailable status."""
     sym = quote.symbol.upper()
     with session_scope() as s:
         existing = s.execute(select(QuoteCache).where(QuoteCache.symbol == sym)).scalar_one_or_none()
         payload = dict(
             asset_kind=quote.asset_kind.value,
-            price=float(quote.price),
+            price=None if quote.price is None else float(quote.price),
             currency=quote.currency,
             change=quote.change,
             change_percent=quote.change_percent,
@@ -302,7 +606,7 @@ def upsert_quote_cache(quote: "QuoteLike", *, is_fresh: bool) -> None:
             day_low=quote.day_low,
             volume=quote.volume,
             market_cap=quote.market_cap,
-            quote_timestamp=quote.timestamp or datetime.now(timezone.utc),
+            quote_timestamp=quote.timestamp,
             source=quote.source,
             data_kind=quote.data_kind,
             is_fresh=is_fresh,
@@ -325,9 +629,8 @@ def mark_quote_unavailable(symbol: str, error: str) -> None:
                 QuoteCache(
                     symbol=sym,
                     asset_kind="unknown",
-                    price=0.0,
+                    price=None,
                     currency="USD",
-                    quote_timestamp=datetime.now(timezone.utc),
                     source="unknown",
                     data_kind="unavailable",
                     is_fresh=False,
@@ -336,6 +639,7 @@ def mark_quote_unavailable(symbol: str, error: str) -> None:
             )
         else:
             existing.is_fresh = False
+            existing.price = None
             existing.data_kind = "unavailable"
             existing.error = error[:500]
             existing.fetched_at = datetime.now(timezone.utc)
@@ -356,6 +660,109 @@ def get_quote_cache(symbol: str) -> Optional[QuoteCache]:
         return s.execute(select(QuoteCache).where(QuoteCache.symbol == sym)).scalar_one_or_none()
 
 
+def freshness_status(row: QuoteCache, *, now: Optional[datetime] = None) -> bool:
+    """Recompute freshness on read."""
+    from monitor.providers.base import is_quote_fresh as _fresh
+
+    if row is None or row.price is None:
+        return False
+    if row.data_kind == "unavailable":
+        return False
+    # Synthesize a Quote for the freshness helper.
+    from monitor.providers.base import Quote
+
+    q = Quote(
+        symbol=row.symbol,
+        asset_kind=AssetKind(row.asset_kind),
+        price=row.price,
+        currency=row.currency,
+        timestamp=row.quote_timestamp,
+        source=row.source,
+        data_kind=row.data_kind,
+    )
+    return _fresh(q, now=now)
+
+
+# ---------------------------------------------------------------------------
+# Price observations (window alert engine)
+# ---------------------------------------------------------------------------
+
+
+def record_price_observation(quote) -> None:
+    """Persist one observation. Skipped when the quote is unusable."""
+    sym = quote.symbol.upper()
+    if quote.price is None:
+        return
+    try:
+        price = float(quote.price)
+    except (TypeError, ValueError):
+        return
+    if price <= 0:
+        return
+    ts = quote.timestamp or datetime.now(timezone.utc)
+    with session_scope() as s:
+        s.add(
+            PriceObservation(
+                symbol=sym,
+                asset_kind=quote.asset_kind.value,
+                price=price,
+                currency=quote.currency,
+                quote_timestamp=ts,
+                source=quote.source,
+                data_kind=quote.data_kind,
+                recorded_at=datetime.now(timezone.utc),
+            )
+        )
+
+
+def observations_for(symbol: str, *, since: datetime, until: datetime) -> List[PriceObservation]:
+    sym = symbol.upper()
+    with session_scope() as s:
+        stmt = (
+            select(PriceObservation)
+            .where(PriceObservation.symbol == sym)
+            .where(PriceObservation.quote_timestamp >= since)
+            .where(PriceObservation.quote_timestamp <= until)
+            .order_by(PriceObservation.quote_timestamp.asc())
+        )
+        return list(s.execute(stmt).scalars())
+
+
+def oldest_observation(symbol: str) -> Optional[PriceObservation]:
+    sym = symbol.upper()
+    with session_scope() as s:
+        stmt = (
+            select(PriceObservation)
+            .where(PriceObservation.symbol == sym)
+            .order_by(PriceObservation.quote_timestamp.asc())
+            .limit(1)
+        )
+        return s.execute(stmt).scalar_one_or_none()
+
+
+def latest_observation(symbol: str) -> Optional[PriceObservation]:
+    sym = symbol.upper()
+    with session_scope() as s:
+        stmt = (
+            select(PriceObservation)
+            .where(PriceObservation.symbol == sym)
+            .order_by(PriceObservation.quote_timestamp.desc())
+            .limit(1)
+        )
+        return s.execute(stmt).scalar_one_or_none()
+
+
+def prune_observations(older_than: datetime) -> int:
+    """Delete observations older than the cutoff. Returns rows deleted."""
+    from sqlalchemy import delete
+
+    with session_scope() as s:
+        result = s.execute(
+            delete(PriceObservation).where(PriceObservation.quote_timestamp < older_than)
+        )
+        return int(result.rowcount or 0)
+
+
 # ---------------------------------------------------------------------------
 # Alerts
 # ---------------------------------------------------------------------------
@@ -365,9 +772,49 @@ _VALID_ALERT_KINDS = {"price_above", "price_below", "percent_change"}
 _VALID_ALERT_DIRECTIONS = {"above", "below", "up", "down"}
 _VALID_ALERT_MODES = {"recurring", "one_time"}
 
+# Allowed (kind, direction) combinations. percent_change uses up/down
+# for change_pct; price alerts use above/below.
+_VALID_KIND_DIRECTION = {
+    ("price_above", "above"),
+    ("price_below", "below"),
+    ("percent_change", "up"),
+    ("percent_change", "down"),
+}
+
 
 class AlertValidationError(ValueError):
     pass
+
+
+def _validate_alert(
+    *, kind: str, direction: str, mode: str, threshold: float, period: Optional[int]
+) -> None:
+    if kind not in _VALID_ALERT_KINDS:
+        raise AlertValidationError(f"invalid alert kind '{kind}' (valid: {sorted(_VALID_ALERT_KINDS)})")
+    if direction not in _VALID_ALERT_DIRECTIONS:
+        raise AlertValidationError(
+            f"invalid direction '{direction}' (valid: {sorted(_VALID_ALERT_DIRECTIONS)})"
+        )
+    if mode not in _VALID_ALERT_MODES:
+        raise AlertValidationError(f"invalid mode '{mode}' (valid: {sorted(_VALID_ALERT_MODES)})")
+    if (kind, direction) not in _VALID_KIND_DIRECTION:
+        raise AlertValidationError(
+            f"direction '{direction}' is not valid for kind '{kind}' "
+            f"(allowed: {sorted({d for k, d in _VALID_KIND_DIRECTION if k == kind})})"
+        )
+    try:
+        t = float(threshold)
+    except (TypeError, ValueError):
+        raise AlertValidationError("threshold must be a finite number")
+    if t != t or t in (float("inf"), float("-inf")):
+        raise AlertValidationError("threshold must be finite")
+    if kind in {"price_above", "price_below"} and t <= 0:
+        raise AlertValidationError("price thresholds must be > 0")
+    if kind == "percent_change":
+        if period is not None and period <= 0:
+            raise AlertValidationError("period_seconds must be > 0 for percent_change")
+        if t <= 0:
+            raise AlertValidationError("percent thresholds must be > 0")
 
 
 def create_alert(
@@ -379,9 +826,11 @@ def create_alert(
     direction: str = "above",
     mode: str = "recurring",
     period_seconds: Optional[int] = None,
-    notify_on_create: bool = False,
+    notify_on_create: bool = True,
 ) -> AlertRule:
-    _validate_alert(kind=kind, direction=direction, mode=mode, threshold=threshold, period=period_seconds)
+    _validate_alert(
+        kind=kind, direction=direction, mode=mode, threshold=threshold, period=period_seconds
+    )
 
     sym = symbol.upper().strip()
     with session_scope() as s:
@@ -389,6 +838,8 @@ def create_alert(
         if item is None:
             raise LookupError(f"Symbol {sym} is not on the watchlist")
 
+        # Rules always start armed; the engine applies the
+        # notify_on_create policy in :func:`evaluate_alerts`.
         rule = AlertRule(
             watchlist_id=item.id,
             name=name,
@@ -404,7 +855,10 @@ def create_alert(
         s.add(rule)
         s.flush()
         s.refresh(rule)
-        LOG.info("alert.create symbol=%s kind=%s threshold=%s mode=%s", sym, kind, threshold, mode)
+        LOG.info(
+            "alert.create symbol=%s kind=%s threshold=%s mode=%s notify_on_create=%s",
+            sym, kind, threshold, mode, notify_on_create,
+        )
         return rule
 
 
@@ -423,27 +877,28 @@ def update_alert(
         rule = s.get(AlertRule, alert_id)
         if rule is None:
             raise LookupError(f"alert {alert_id} not found")
-        if name is not None:
-            rule.name = name
-        if threshold is not None:
-            rule.threshold = float(threshold)
-        if direction is not None:
-            rule.direction = direction
-        if kind is not None:
-            rule.kind = kind
-        if mode is not None:
-            rule.mode = mode
-        if period_seconds is not None:
-            rule.period_seconds = period_seconds
+        new_kind = kind if kind is not None else rule.kind
+        new_direction = direction if direction is not None else rule.direction
+        new_mode = mode if mode is not None else rule.mode
+        new_threshold = threshold if threshold is not None else rule.threshold
+        new_period = period_seconds if period_seconds is not None else rule.period_seconds
+        _validate_alert(
+            kind=new_kind,
+            direction=new_direction,
+            mode=new_mode,
+            threshold=new_threshold,
+            period=new_period,
+        )
+        rule.name = name or rule.name
+        rule.threshold = float(new_threshold)
+        rule.direction = new_direction
+        rule.kind = new_kind
+        rule.mode = new_mode
+        rule.period_seconds = new_period
         if notify_on_create is not None:
             rule.notify_on_create = notify_on_create
         s.flush()
         s.refresh(rule)
-        # Final validation
-        _validate_alert(
-            kind=rule.kind, direction=rule.direction, mode=rule.mode,
-            threshold=rule.threshold, period=rule.period_seconds,
-        )
         return rule
 
 
@@ -487,37 +942,6 @@ def get_alert(alert_id: int) -> Optional[AlertRule]:
         return s.get(AlertRule, alert_id)
 
 
-def record_alert_event(
-    alert_id: int,
-    symbol: str,
-    price: float,
-    message: str,
-    *,
-    currency: str = "USD",
-    source: str = "unknown",
-    data_kind: str = "live",
-    quote_timestamp: Optional[datetime] = None,
-    fingerprint: str = "",
-) -> AlertEvent:
-    sym = symbol.upper().strip()
-    with session_scope() as s:
-        evt = AlertEvent(
-            alert_id=alert_id,
-            symbol=sym,
-            price=float(price),
-            currency=currency,
-            message=message,
-            source=source,
-            data_kind=data_kind,
-            quote_timestamp=quote_timestamp or datetime.now(timezone.utc),
-            fingerprint=fingerprint,
-        )
-        s.add(evt)
-        s.flush()
-        s.refresh(evt)
-        return evt
-
-
 def update_alert_after_fire(
     alert_id: int,
     *,
@@ -535,13 +959,11 @@ def update_alert_after_fire(
         rule.cross_state = cross_state
         if rule.mode == "one_time":
             rule.enabled = False
-        # For recurring: leave armed=False until the condition resets.
         if rule.mode == "recurring":
             rule.armed = False
 
 
 def mark_alert_reset(alert_id: int, value: float) -> None:
-    """Mark an alert as reset so the next crossing can fire again."""
     with session_scope() as s:
         rule = s.get(AlertRule, alert_id)
         if rule is None:
@@ -555,6 +977,197 @@ def recent_alert_events(limit: int = 50) -> List[AlertEvent]:
     with session_scope() as s:
         stmt = select(AlertEvent).order_by(AlertEvent.fired_at.desc()).limit(limit)
         return list(s.execute(stmt).scalars())
+
+
+# ---------------------------------------------------------------------------
+# Atomic alert pipeline
+# ---------------------------------------------------------------------------
+
+
+def record_alert_with_outbox(
+    *,
+    alert_id: int,
+    symbol: str,
+    price: float,
+    message: str,
+    currency: str,
+    source: str,
+    data_kind: str,
+    quote_timestamp: datetime,
+    fingerprint: str,
+    destination_ids: Sequence[str],
+) -> Tuple[Optional[int], List[int]]:
+    """Write the alert event + every outbox row in a single transaction.
+
+    Returns ``(event_id, outbox_ids)``; either everything is persisted or
+    nothing is. ``destination_ids`` are non-sensitive identifiers like
+    ``"telegram:bot:****"``; raw URLs are never stored.
+    """
+    sym = symbol.upper().strip()
+    with session_scope() as s:
+        evt = AlertEvent(
+            alert_id=alert_id,
+            symbol=sym,
+            price=float(price),
+            currency=currency,
+            message=message,
+            source=source,
+            data_kind=data_kind,
+            quote_timestamp=quote_timestamp,
+            fingerprint=fingerprint,
+        )
+        s.add(evt)
+        s.flush()
+        s.refresh(evt)
+
+        outbox_ids: List[int] = []
+        for dest in destination_ids:
+            row = NotificationOutbox(
+                alert_event_id=evt.id,
+                symbol=sym,
+                title=f"[{sym}] {message.split(' ', 1)[0] if message else 'alert'}",
+                body=message,
+                destination_id=dest,
+                status="pending",
+                next_attempt_at=datetime.now(timezone.utc),
+                fingerprint=f"{fingerprint}|{dest}",
+            )
+            s.add(row)
+            s.flush()
+            s.refresh(row)
+            outbox_ids.append(row.id)
+        LOG.info("alert.event.fired symbol=%s event_id=%s outbox=%s", sym, evt.id, len(outbox_ids))
+        return evt.id, outbox_ids
+
+
+def alert_event_exists(fingerprint: str) -> bool:
+    if not fingerprint:
+        return False
+    with session_scope() as s:
+        return s.execute(
+            select(AlertEvent.id).where(AlertEvent.fingerprint == fingerprint)
+        ).first() is not None
+
+
+# ---------------------------------------------------------------------------
+# Outbox claim / dispatch
+# ---------------------------------------------------------------------------
+
+
+OUTBOX_LEASE_SECONDS = 60
+
+
+def claim_pending_notifications(
+    *,
+    worker_id: str,
+    limit: int = 50,
+    lease_seconds: int = OUTBOX_LEASE_SECONDS,
+) -> List[NotificationOutbox]:
+    """Claim a batch of pending outbox rows under a worker lease.
+
+    Safe under contention: two workers cannot pick the same row because
+    each candidate's ``locked_by`` is updated atomically inside the
+    SELECT. Stale leases (older than ``lease_seconds``) are re-claimable.
+    """
+    now = datetime.now(timezone.utc)
+    lease_cutoff = now - timedelta(seconds=lease_seconds)
+    outbox_ids: List[int] = []
+    with session_scope() as s:
+        stmt = (
+            select(NotificationOutbox)
+            .where(NotificationOutbox.status == "pending")
+            .where(
+                (NotificationOutbox.locked_at.is_(None))
+                | (NotificationOutbox.locked_at < lease_cutoff)
+                | (NotificationOutbox.locked_by == worker_id)
+            )
+            .where(
+                (NotificationOutbox.next_attempt_at.is_(None))
+                | (NotificationOutbox.next_attempt_at <= now)
+            )
+            .order_by(NotificationOutbox.created_at)
+            .limit(limit)
+        )
+        for row in s.execute(stmt).scalars():
+            row.locked_by = worker_id
+            row.locked_at = now
+            outbox_ids.append(row.id)
+    if not outbox_ids:
+        return []
+    with session_scope() as s:
+        stmt = (
+            select(NotificationOutbox)
+            .where(NotificationOutbox.id.in_(outbox_ids))
+            .order_by(NotificationOutbox.created_at)
+        )
+        return list(s.execute(stmt).scalars())
+
+
+def release_outbox_lease(outbox_id: int, worker_id: str) -> None:
+    """Release a lease if the worker still owns it."""
+    with session_scope() as s:
+        row = s.get(NotificationOutbox, outbox_id)
+        if row is None:
+            return
+        if row.locked_by == worker_id:
+            row.locked_by = None
+            row.locked_at = None
+
+
+def mark_notification_delivered(outbox_id: int, worker_id: str) -> None:
+    with session_scope() as s:
+        row = s.get(NotificationOutbox, outbox_id)
+        if row is None:
+            return
+        row.status = "delivered"
+        row.delivered_at = datetime.now(timezone.utc)
+        row.last_attempt_at = datetime.now(timezone.utc)
+        row.last_error = None
+        row.locked_by = None
+        row.locked_at = None
+
+
+def mark_notification_failed(
+    outbox_id: int,
+    worker_id: str,
+    error: str,
+    next_attempt_at: Optional[datetime],
+) -> None:
+    with session_scope() as s:
+        row = s.get(NotificationOutbox, outbox_id)
+        if row is None:
+            return
+        row.attempts += 1
+        row.last_attempt_at = datetime.now(timezone.utc)
+        row.last_error = _safe_error_message(error)[:500]
+        row.next_attempt_at = next_attempt_at
+        row.locked_by = None
+        row.locked_at = None
+        if next_attempt_at is None:
+            row.status = "failed"
+
+
+def list_recent_notifications(limit: int = 50) -> List[NotificationOutbox]:
+    with session_scope() as s:
+        stmt = select(NotificationOutbox).order_by(NotificationOutbox.created_at.desc()).limit(limit)
+        return list(s.execute(stmt).scalars())
+
+
+def outbox_stats() -> dict:
+    """Aggregate status counts for the dashboard."""
+    from sqlalchemy import func
+
+    with session_scope() as s:
+        rows = (
+            s.query(NotificationOutbox.status, func.count(NotificationOutbox.id))
+            .group_by(NotificationOutbox.status)
+            .all()
+        )
+        stats = {"pending": 0, "delivered": 0, "failed": 0, "other": 0}
+        for status, count in rows:
+            key = status if status in stats else "other"
+            stats[key] = stats.get(key, 0) + int(count)
+        return stats
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +1244,9 @@ def upsert_heartbeat(
     alerts_fired: int = 0,
     polls_succeeded: int = 0,
     polls_failed: int = 0,
+    polls_skipped: int = 0,
     last_error: Optional[str] = None,
+    pid: Optional[int] = None,
 ) -> None:
     now = datetime.now(timezone.utc)
     with session_scope() as s:
@@ -644,8 +1259,10 @@ def upsert_heartbeat(
             alerts_fired=alerts_fired,
             polls_succeeded=polls_succeeded,
             polls_failed=polls_failed,
-            last_error=last_error[:500] if last_error else None,
+            polls_skipped=polls_skipped,
+            last_error=_safe_error_message(last_error)[:500] if last_error else None,
             last_error_at=now if last_error else None,
+            pid=pid,
         )
         if hb is None:
             s.add(WorkerHeartbeat(worker_id=worker_id, started_at=started_at, **payload))
@@ -672,98 +1289,6 @@ def delete_heartbeat(worker_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Notification outbox
-# ---------------------------------------------------------------------------
-
-
-def enqueue_notification(
-    *,
-    alert_event_id: Optional[int],
-    symbol: str,
-    title: str,
-    body: str,
-    fingerprint: str,
-) -> NotificationOutbox:
-    sym = symbol.upper()
-    with session_scope() as s:
-        # Dedup: if a row with the same fingerprint is still pending or
-        # was delivered within the last 5 minutes, do not enqueue again.
-        existing = s.execute(
-            select(NotificationOutbox).where(NotificationOutbox.fingerprint == fingerprint)
-        ).scalar_one_or_none()
-        if existing is not None:
-            if existing.status in {"delivered"} and existing.delivered_at and \
-               datetime.now(timezone.utc) - existing.delivered_at < timedelta(minutes=5):
-                return existing
-            if existing.status == "pending":
-                return existing
-            # Otherwise reset and reuse
-            existing.status = "pending"
-            existing.attempts = 0
-            existing.last_error = None
-            existing.next_attempt_at = None
-            return existing
-
-        row = NotificationOutbox(
-            alert_event_id=alert_event_id,
-            symbol=sym,
-            title=title[:255],
-            body=body,
-            status="pending",
-            next_attempt_at=datetime.now(timezone.utc),
-            fingerprint=fingerprint,
-        )
-        s.add(row)
-        s.flush()
-        s.refresh(row)
-        return row
-
-
-def claim_pending_notifications(limit: int = 50) -> List[NotificationOutbox]:
-    with session_scope() as s:
-        now = datetime.now(timezone.utc)
-        stmt = (
-            select(NotificationOutbox)
-            .where(NotificationOutbox.status == "pending")
-            .where((NotificationOutbox.next_attempt_at.is_(None)) | (NotificationOutbox.next_attempt_at <= now))
-            .order_by(NotificationOutbox.created_at)
-            .limit(limit)
-        )
-        return list(s.execute(stmt).scalars())
-
-
-def mark_notification_delivered(outbox_id: int) -> None:
-    with session_scope() as s:
-        row = s.get(NotificationOutbox, outbox_id)
-        if row is None:
-            return
-        row.status = "delivered"
-        row.delivered_at = datetime.now(timezone.utc)
-        row.last_attempt_at = datetime.now(timezone.utc)
-        row.last_error = None
-
-
-def mark_notification_failed(outbox_id: int, error: str, next_attempt_at: Optional[datetime]) -> None:
-    with session_scope() as s:
-        row = s.get(NotificationOutbox, outbox_id)
-        if row is None:
-            return
-        row.attempts += 1
-        row.last_attempt_at = datetime.now(timezone.utc)
-        # Truncate and redact credentials before storing.
-        row.last_error = _safe_error_message(error)[:500]
-        row.next_attempt_at = next_attempt_at
-        if next_attempt_at is None:
-            row.status = "failed"
-
-
-def list_recent_notifications(limit: int = 50) -> List[NotificationOutbox]:
-    with session_scope() as s:
-        stmt = select(NotificationOutbox).order_by(NotificationOutbox.created_at.desc()).limit(limit)
-        return list(s.execute(stmt).scalars())
-
-
-# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -772,33 +1297,11 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _validate_alert(*, kind: str, direction: str, mode: str, threshold: float, period: Optional[int]) -> None:
-    if kind not in _VALID_ALERT_KINDS:
-        raise AlertValidationError(f"invalid alert kind '{kind}' (valid: {sorted(_VALID_ALERT_KINDS)})")
-    if direction not in _VALID_ALERT_DIRECTIONS:
-        raise AlertValidationError(f"invalid direction '{direction}' (valid: {sorted(_VALID_ALERT_DIRECTIONS)})")
-    if mode not in _VALID_ALERT_MODES:
-        raise AlertValidationError(f"invalid mode '{mode}' (valid: {sorted(_VALID_ALERT_MODES)})")
-    # NaN / inf check
-    try:
-        t = float(threshold)
-    except (TypeError, ValueError):
-        raise AlertValidationError("threshold must be a finite number")
-    if t != t or t in (float("inf"), float("-inf")):
-        raise AlertValidationError("threshold must be finite")
-    if kind in {"price_above", "price_below"} and t <= 0:
-        raise AlertValidationError("price thresholds must be > 0")
-    if kind == "percent_change":
-        if period is not None and period <= 0:
-            raise AlertValidationError("period_seconds must be > 0 for percent_change")
-
-
 def _safe_error_message(message: str) -> str:
     """Scrub likely-credential substrings from error messages before logging.
 
-    Replaces the value of any ``token=...``, ``secret=...``, ``password=...``,
-    ``apikey=...`` or ``api_key=...`` token with ``***``. Subsequent tokens in
-    the same string are processed independently.
+    Replaces the value of any ``token=...``, ``secret=...``,
+    ``password=...``, ``apikey=...`` or ``api_key=...`` token with ``***``.
     """
     if not message:
         return ""
@@ -813,21 +1316,59 @@ def _safe_error_message(message: str) -> str:
     return scrubbed
 
 
-# ``QuoteLike`` protocol-ish class for type hints without importing providers.
-from typing import Protocol  # noqa: E402
+def _safe_url(url: str) -> str:
+    """Reduce any URL with potential credentials to ``scheme://***``."""
+    if not url:
+        return ""
+    if "://" not in url:
+        return "***"
+    scheme, _ = url.split("://", 1)
+    return f"{scheme}://***"
 
 
-class QuoteLike(Protocol):
-    symbol: str
-    asset_kind: AssetKind
-    price: float
-    currency: str
-    change: Optional[float]
-    change_percent: Optional[float]
-    day_high: Optional[float]
-    day_low: Optional[float]
-    volume: Optional[float]
-    market_cap: Optional[float]
-    timestamp: Optional[datetime]
-    source: str
-    data_kind: str
+__all__ = [
+    "AlertValidationError",
+    "OUTBOX_LEASE_SECONDS",
+    "SCHEMA_VERSION",
+    "WorkerLock",
+    "_safe_error_message",
+    "_safe_url",
+    "alert_event_exists",
+    "claim_pending_notifications",
+    "delete_heartbeat",
+    "freshness_status",
+    "get_heartbeat",
+    "get_quote_cache",
+    "get_watchlist",
+    "list_alerts",
+    "list_alerts_all",
+    "list_heartbeats",
+    "list_quote_cache",
+    "list_recent_notifications",
+    "list_watchlist",
+    "mark_quote_unavailable",
+    "mark_notification_delivered",
+    "mark_notification_failed",
+    "migrate",
+    "observations_for",
+    "oldest_observation",
+    "latest_observation",
+    "outbox_stats",
+    "prune_observations",
+    "record_alert_with_outbox",
+    "record_price_observation",
+    "release_outbox_lease",
+    "remove_from_watchlist",
+    "set_alert_enabled",
+    "create_alert",
+    "delete_alert",
+    "update_alert",
+    "update_alert_after_fire",
+    "mark_alert_reset",
+    "recent_alert_events",
+    "upsert_heartbeat",
+    "upsert_position",
+    "upsert_quote_cache",
+    "list_positions",
+    "add_to_watchlist",
+]

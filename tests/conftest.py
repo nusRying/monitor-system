@@ -28,7 +28,11 @@ def _isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_API_TOKEN", "")
     monkeypatch.setenv("MONITOR_DASHBOARD_HOST", "127.0.0.1")
     monkeypatch.setenv("MONITOR_DASHBOARD_PORT", "0")  # unused in tests
-    monkeypatch.setenv("MONITOR_ALERT_COOLDOWN_SECONDS", "0")  # speed up alert tests
+    monkeypatch.setenv("MONITOR_ALERT_COOLDOWN_SECONDS", "0")
+    # Both poll/tick intervals are small in tests so the dispatcher
+    # loop exits quickly between rounds.
+    monkeypatch.setenv("MONITOR_POLL_INTERVAL_SECONDS", "1")
+    monkeypatch.setenv("MONITOR_TICK_INTERVAL_SECONDS", "1")
 
     # Reload any cached settings and drop the cached engine/session so a
     # new SQLite file in ``tmp_path`` is picked up.
@@ -74,7 +78,19 @@ def _patch_registry(monkeypatch: pytest.MonkeyPatch):
             )
 
         def get_history(self, symbol, kind, *, range_="1mo", interval="1d"):
-            return None
+            import pandas as pd
+
+            idx = pd.date_range("2025-01-01", periods=2, freq="D")
+            return pd.DataFrame(
+                {
+                    "open": [1.0, 1.4],
+                    "high": [1.5, 1.6],
+                    "low": [0.9, 1.3],
+                    "close": [1.4, 1.5],
+                    "volume": [10.0, 11.0],
+                },
+                index=idx,
+            )
 
     class FakeRegistry:
         def for_kind(self, kind, name=None):
@@ -88,6 +104,41 @@ def _patch_registry(monkeypatch: pytest.MonkeyPatch):
 def fresh_db():
     """Re-initialize the storage layer with an empty schema."""
     from monitor.storage import database as db
+
     db.reset_engine()
     db.engine()
     return db
+
+
+@pytest.fixture()
+def fake_quote_factory():
+    """Returns a callable that builds a canonical Quote."""
+
+    def _make(
+        symbol: str,
+        price: float,
+        *,
+        kind=None,
+        currency: str = "USD",
+        timestamp=None,
+        data_kind: str = "live",
+        source: str = "fake",
+        change_percent: float | None = None,
+    ):
+        from datetime import datetime, timezone
+
+        from monitor.core.types import AssetKind
+        from monitor.providers.base import Quote
+
+        return Quote(
+            symbol=symbol.upper(),
+            asset_kind=kind or AssetKind.STOCK,
+            price=price,
+            currency=currency,
+            timestamp=timestamp or datetime.now(timezone.utc),
+            source=source,
+            data_kind=data_kind,
+            change_percent=change_percent,
+        )
+
+    return _make

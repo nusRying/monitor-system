@@ -2,12 +2,24 @@
 
 The dashboard is intentionally read-mostly: it reads watchlist, alerts,
 positions and ``quote_cache`` from SQLite and never calls market data
-providers directly. The :mod:`monitor.worker` process is the sole owner
-of market data fetching.
+providers for the regular refresh path. The :mod:`monitor.worker`
+process is the sole owner of market data fetching. The ``/api/history``
+endpoint still hits the provider for explicit, user-initiated chart
+loads.
 
-Authentication uses the ``Authorization: Bearer <token>`` header.
-``MONITOR_API_TOKEN`` is the only auth surface; ``?token=...`` query
-parameters are *never* accepted (Sup. item #8).
+Authentication (Phase 2B):
+  - ``Authorization: Bearer <token>`` is the only accepted
+    authentication surface.
+  - If ``MONITOR_API_TOKEN`` is set, every non-loopback request must
+    include the bearer token. Loopback requests are exempt so the user
+    can open the dashboard at ``http://127.0.0.1:8765`` without typing
+    a token during local development.
+  - If ``MONITOR_API_TOKEN`` is **empty** and the bind address is not
+    loopback, the request is rejected (Sup. item #6 - "refuse non-local
+    deployment without authentication").
+
+Freshness is recomputed on every read so a cached quote can be flagged
+stale without rewriting the row.
 """
 
 from __future__ import annotations
@@ -17,10 +29,10 @@ import secrets
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -28,7 +40,11 @@ from monitor.analysis.technicals import summary_stats
 from monitor.core.config import get_settings
 from monitor.core.logging import configure_logging, get_logger
 from monitor.core.types import AssetKind
-from monitor.providers.base import history_to_records, is_quote_fresh
+from monitor.notifications.dispatcher import (
+    Destination,
+    NotificationDispatcher,
+)
+from monitor.providers.base import history_to_records
 from monitor.storage import database as db
 from monitor.storage.models import AlertRule, PortfolioPosition, WatchlistItem
 
@@ -36,13 +52,6 @@ LOG = get_logger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-
-
-def _build_registry():
-    """Lazy resolver so tests can monkeypatch ``ProviderRegistry``."""
-    from monitor.providers.registry import ProviderRegistry
-
-    return ProviderRegistry()
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +92,7 @@ class AlertCreateRequest(BaseModel):
     direction: Optional[str] = None
     mode: Optional[str] = "recurring"
     period_seconds: Optional[int] = None
-    notify_on_create: bool = False
+    notify_on_create: bool = True
 
     @field_validator("symbol")
     @classmethod
@@ -216,18 +225,54 @@ class PositionUpsertRequest(BaseModel):
 
 
 def _extract_token(request: Request) -> Optional[str]:
-    """Read the bearer token from the Authorization header only."""
     auth = request.headers.get("Authorization")
     if auth and auth.lower().startswith("bearer "):
         return auth.split(" ", 1)[1].strip() or None
     return None
 
 
+def _client_is_local(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback
+
+
 def _require_auth(request: Request) -> None:
+    """Authentication rules:
+
+    - If ``MONITOR_API_TOKEN`` is configured, every request that does
+      **not** originate from a loopback client must present a matching
+      bearer token.
+    - If ``MONITOR_API_TOKEN`` is empty AND the request does not
+      originate from loopback, the request is rejected (403).
+    - Loopback requests are always allowed so the dashboard remains
+      usable on the local machine during development.
+    """
     settings = get_settings()
-    expected = settings.monitor_api_token
-    if not expected:
+    expected = settings.monitor_api_token or None
+    is_local = _client_is_local(request)
+
+    if is_local and not expected:
+        # No token configured AND loopback -> allow (dev convenience).
         return
+
+    if not expected:
+        # No token configured AND non-loopback -> refuse.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "refusing non-localhost access: set MONITOR_API_TOKEN to a "
+                "secure bearer token before binding outside 127.0.0.1"
+            ),
+        )
+
+    # Token configured: enforce on non-loopback; allow loopback.
+    if is_local:
+        return
+
     provided = _extract_token(request)
     if provided is None:
         raise HTTPException(
@@ -243,14 +288,11 @@ def _require_auth(request: Request) -> None:
         )
 
 
-def _client_is_local(request: Request) -> bool:
-    """Treat loopback clients as trusted; everything else must auth."""
-    host = (request.client.host if request.client else "") or ""
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback
+def _safe_error_detail(message: str) -> str:
+    """Sanitize exception text before it leaves the API."""
+    from monitor.storage.database import _safe_error_message
+
+    return _safe_error_message(message)
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +305,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="Monitor System",
-        version="0.2.0",
+        version="0.3.0",
         description="Stock, ETF and cryptocurrency monitor.",
     )
 
@@ -275,8 +317,7 @@ def create_app() -> FastAPI:
 
 
 def _register_routes(app: FastAPI) -> None:
-    """Register FastAPI routes. The provider registry is resolved per-request
-    so test-time monkeypatching always wins."""
+    """Register FastAPI routes."""
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -298,12 +339,11 @@ def _register_routes(app: FastAPI) -> None:
         return {
             "schema_version": db.SCHEMA_VERSION,
             "heartbeats": heartbeats,
+            "outbox_stats": db.outbox_stats(),
         }
 
     @app.post("/api/notify-test")
     def notify_test(_: None = Depends(_require_auth)):
-        from monitor.notifications.dispatcher import NotificationDispatcher
-
         d = NotificationDispatcher()
         if not d.has_targets:
             raise HTTPException(
@@ -311,7 +351,12 @@ def _register_routes(app: FastAPI) -> None:
                 detail="No MONITOR_APPRISE_URLS configured; cannot send a test notification.",
             )
         results = d.notify("Monitor System test", "If you can read this, your channel works.")
-        return {"results": [r.__dict__ for r in results]}
+        return {
+            "results": [
+                {"target": r.target, "success": r.success, "error": _safe_error_detail(r.error or "")}
+                for r in results
+            ]
+        }
 
     # ------------------------------------------------------------------
     # Watchlist
@@ -333,6 +378,14 @@ def _register_routes(app: FastAPI) -> None:
             raise HTTPException(
                 status_code=400, detail=f"unknown asset_kind: {req.asset_kind}"
             )
+        # Reject incompatible provider/kind at the boundary.
+        if req.preferred_provider:
+            from monitor.providers.registry import validate_provider_selection
+
+            try:
+                validate_provider_selection(kind.value, req.preferred_provider)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=_safe_error_detail(str(exc)))
         item = db.add_to_watchlist(
             req.symbol,
             kind,
@@ -356,11 +409,11 @@ def _register_routes(app: FastAPI) -> None:
     @app.get("/api/quotes")
     def quotes_endpoint(_: None = Depends(_require_auth)):
         items = db.list_watchlist(active_only=True)
-        # Build a symbol -> watchlist_item map for metadata.
         meta = {i.symbol.upper(): _watchlist_to_dict(i) for i in items}
         cache_rows = db.list_quote_cache(active_only=True)
         cache_by_symbol = {row.symbol.upper(): row for row in cache_rows}
 
+        now = datetime.now(timezone.utc)
         out = []
         stale_symbols = []
         unavailable_symbols = []
@@ -383,9 +436,12 @@ def _register_routes(app: FastAPI) -> None:
                     "preferred_provider": watch.get("preferred_provider"),
                 })
                 continue
-            if row.data_kind == "unavailable":
+            # Recompute freshness on read so the dashboard never reports a
+            # stale row as fresh.
+            is_fresh = db.freshness_status(row, now=now)
+            if row.data_kind == "unavailable" or row.price is None:
                 unavailable_symbols.append(sym_upper)
-            elif not row.is_fresh:
+            elif not is_fresh:
                 stale_symbols.append(sym_upper)
             out.append({
                 "symbol": row.symbol,
@@ -402,7 +458,7 @@ def _register_routes(app: FastAPI) -> None:
                 "timestamp": row.quote_timestamp.isoformat() if row.quote_timestamp else None,
                 "source": row.source,
                 "data_kind": row.data_kind,
-                "is_fresh": row.is_fresh,
+                "is_fresh": is_fresh,
                 "fetched_at": row.fetched_at.isoformat() if row.fetched_at else None,
                 "error": row.error,
                 "preferred_provider": watch.get("preferred_provider"),
@@ -424,12 +480,17 @@ def _register_routes(app: FastAPI) -> None:
         interval: str = "1d",
         _: None = Depends(_require_auth),
     ):
+        from monitor.providers.registry import ProviderRegistry
+
         kind = AssetKind.from_symbol(symbol)
-        provider = _build_registry().for_kind(kind)
+        try:
+            provider = ProviderRegistry().for_kind(kind)
+        except ProviderError as exc:
+            raise HTTPException(status_code=400, detail=_safe_error_detail(str(exc)))
         try:
             df = provider.get_history(symbol, kind, range_=range, interval=interval)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(status_code=502, detail=_safe_error_detail(str(exc)))
         records = history_to_records(df)
         return {
             "symbol": symbol.upper(),
@@ -438,6 +499,8 @@ def _register_routes(app: FastAPI) -> None:
             "bars": records,
             "stats": summary_stats(df),
             "source": provider.name,
+            "data_kind": "historical",
+            "actual_interval": interval,
         }
 
     # ------------------------------------------------------------------
@@ -462,9 +525,9 @@ def _register_routes(app: FastAPI) -> None:
                 notify_on_create=req.notify_on_create,
             )
         except db.AlertValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=400, detail=_safe_error_detail(str(exc)))
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            raise HTTPException(status_code=404, detail=_safe_error_detail(str(exc)))
         return _alert_to_dict(rule)
 
     @app.patch("/api/alerts/{alert_id}")
@@ -481,9 +544,9 @@ def _register_routes(app: FastAPI) -> None:
                 notify_on_create=req.notify_on_create,
             )
         except db.AlertValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=400, detail=_safe_error_detail(str(exc)))
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            raise HTTPException(status_code=404, detail=_safe_error_detail(str(exc)))
         return _alert_to_dict(rule)
 
     @app.post("/api/alerts/{alert_id}/enabled")
@@ -491,7 +554,7 @@ def _register_routes(app: FastAPI) -> None:
         try:
             rule = db.set_alert_enabled(alert_id, req.enabled)
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            raise HTTPException(status_code=404, detail=_safe_error_detail(str(exc)))
         return _alert_to_dict(rule)
 
     @app.delete("/api/alerts/{alert_id}")
@@ -515,7 +578,7 @@ def _register_routes(app: FastAPI) -> None:
         return [_notification_to_dict(r) for r in rows]
 
     # ------------------------------------------------------------------
-    # Portfolio (currency-aware)
+    # Portfolio (currency-aware, FX-or-unavailable)
     # ------------------------------------------------------------------
     @app.get("/api/portfolio")
     def portfolio(_: None = Depends(_require_auth)):
@@ -530,18 +593,26 @@ def _register_routes(app: FastAPI) -> None:
             row = _portfolio_row(pos, cache)
             bucket = groups[row["currency"]]
             bucket["positions"].append(row)
-            bucket["totals"]["total_cost"] += row["cost_basis"]
-            bucket["totals"]["total_market_value"] += row["market_value"] or 0.0
-            bucket["totals"]["unrealized_pnl"] += row["unrealized_pnl"] or 0.0
             bucket["totals"]["positions"] += 1
-            bucket["totals"]["unavailable"] += 1 if row["price"] is None else 0
+            if row["valuation_unavailable"]:
+                bucket["totals"]["unavailable"] += 1
+                continue
+            bucket["totals"]["total_cost"] += row["cost_basis"]
+            if row["market_value"] is not None:
+                bucket["totals"]["total_market_value"] += row["market_value"]
+                bucket["totals"]["unrealized_pnl"] += row["unrealized_pnl"] or 0.0
 
         for currency, bucket in groups.items():
             cost = bucket["totals"]["total_cost"]
-            if cost > 0:
-                bucket["totals"]["unrealized_pnl_pct"] = bucket["totals"]["unrealized_pnl"] / cost * 100.0
-            else:
-                bucket["totals"]["unrealized_pnl_pct"] = 0.0
+            mv = bucket["totals"]["total_market_value"]
+            bucket["totals"]["unrealized_pnl_pct"] = (
+                (bucket["totals"]["unrealized_pnl"] / cost * 100.0) if cost > 0 else 0.0
+            )
+            bucket["totals"]["is_complete"] = bucket["totals"]["unavailable"] == 0
+            bucket["totals"]["valuation_note"] = (
+                "complete" if bucket["totals"]["is_complete"]
+                else f"{bucket['totals']['unavailable']} position(s) excluded (missing quote or cross-currency)"
+            )
 
         return {"by_currency": groups}
 
@@ -556,9 +627,9 @@ def _register_routes(app: FastAPI) -> None:
                 note=req.note,
             )
         except db.AlertValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=400, detail=_safe_error_detail(str(exc)))
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            raise HTTPException(status_code=404, detail=_safe_error_detail(str(exc)))
         return {
             "id": pos.id,
             "symbol": pos.item.symbol,
@@ -594,12 +665,16 @@ def _empty_totals() -> dict:
         "unrealized_pnl_pct": 0.0,
         "positions": 0,
         "unavailable": 0,
+        "is_complete": True,
+        "valuation_note": "complete",
     }
 
 
 def _portfolio_row(pos: PortfolioPosition, cache) -> dict:
     sym = pos.item.symbol.upper()
     avg_cost = float(pos.cost_basis) / float(pos.quantity) if pos.quantity else 0.0
+    watch_currency = pos.item.quote_currency or "USD"
+    pos_currency = pos.currency or watch_currency
     if cache is None or cache.data_kind == "unavailable" or cache.price is None:
         return {
             "symbol": sym,
@@ -607,7 +682,7 @@ def _portfolio_row(pos: PortfolioPosition, cache) -> dict:
             "quantity": float(pos.quantity),
             "cost_basis": float(pos.cost_basis),
             "avg_cost": avg_cost,
-            "currency": pos.currency,
+            "currency": pos_currency,
             "price": None,
             "market_value": None,
             "unrealized_pnl": None,
@@ -617,6 +692,29 @@ def _portfolio_row(pos: PortfolioPosition, cache) -> dict:
             "is_fresh": False,
             "quote_timestamp": None,
             "error": cache.error if cache else "no quote yet",
+            "valuation_unavailable": True,
+            "valuation_reason": "missing_quote",
+        }
+    # Currency mismatch without FX: mark unavailable (FX-or-unavailable).
+    if pos_currency != (cache.currency or watch_currency):
+        return {
+            "symbol": sym,
+            "asset_kind": pos.item.asset_kind,
+            "quantity": float(pos.quantity),
+            "cost_basis": float(pos.cost_basis),
+            "avg_cost": avg_cost,
+            "currency": pos_currency,
+            "price": cache.price,
+            "market_value": None,
+            "unrealized_pnl": None,
+            "unrealized_pnl_pct": None,
+            "source": cache.source,
+            "data_kind": cache.data_kind,
+            "is_fresh": db.freshness_status(cache),
+            "quote_timestamp": cache.quote_timestamp.isoformat() if cache.quote_timestamp else None,
+            "error": None,
+            "valuation_unavailable": True,
+            "valuation_reason": f"cross_currency:{cache.currency}->{pos_currency}",
         }
     price = float(cache.price)
     market_value = float(pos.quantity) * price
@@ -628,16 +726,17 @@ def _portfolio_row(pos: PortfolioPosition, cache) -> dict:
         "quantity": float(pos.quantity),
         "cost_basis": float(pos.cost_basis),
         "avg_cost": avg_cost,
-        "currency": pos.currency,
+        "currency": pos_currency,
         "price": price,
         "market_value": market_value,
         "unrealized_pnl": pnl,
         "unrealized_pnl_pct": pct,
         "source": cache.source,
         "data_kind": cache.data_kind,
-        "is_fresh": cache.is_fresh,
+        "is_fresh": db.freshness_status(cache),
         "quote_timestamp": cache.quote_timestamp.isoformat() if cache.quote_timestamp else None,
         "error": cache.error,
+        "valuation_unavailable": False,
     }
 
 
@@ -700,11 +799,12 @@ def _notification_to_dict(r) -> dict:
         "alert_event_id": r.alert_event_id,
         "symbol": r.symbol,
         "title": r.title,
+        "destination_id": r.destination_id,
         "status": r.status,
         "attempts": r.attempts,
         "next_attempt_at": r.next_attempt_at.isoformat() if r.next_attempt_at else None,
         "delivered_at": r.delivered_at.isoformat() if r.delivered_at else None,
-        "last_error": r.last_error,
+        "last_error": _safe_error_detail(r.last_error or ""),
         "created_at": r.created_at.isoformat() if r.created_at else None,
     }
 

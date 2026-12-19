@@ -63,7 +63,19 @@ class CoinGeckoProvider(MarketDataProvider):
             "include_market_cap": "true",
             "include_last_updated_at": "true",
         }
-        resp = self._request(url, params=params, coin_id=coin_id)
+        try:
+            resp = self._request(url, params=params, coin_id=coin_id)
+        except ProviderError:
+            return Quote(
+                symbol=symbol.upper(),
+                asset_kind=kind,
+                price=None,
+                currency="USD",
+                source=self.name,
+                data_kind="unavailable",
+                timestamp=None,
+                metadata={"coingecko_id": coin_id, "error": "no upstream data"},
+            )
 
         data = resp.json()
         if coin_id not in data:
@@ -87,6 +99,10 @@ class CoinGeckoProvider(MarketDataProvider):
         else:
             change = None
 
+        # CoinGecko's /simple/price endpoint returns a *spot* observation,
+        # not a true OHLC candle. day_high / day_low / volume are not
+        # available here, so we leave them None and let the caller treat
+        # these as spot price points, not candles.
         return Quote(
             symbol=symbol.upper(),
             asset_kind=kind,
@@ -103,7 +119,11 @@ class CoinGeckoProvider(MarketDataProvider):
             timestamp=timestamp,
             source=self.name,
             data_kind="live",
-            metadata={"coingecko_id": coin_id},
+            metadata={
+                "coingecko_id": coin_id,
+                "interval": "spot",
+                "is_ohlc": False,
+            },
         )
 
     def get_history(

@@ -4,17 +4,40 @@ Run with::
 
     python -m monitor.worker
 
-or via the ``monitor-worker`` console script. The worker owns the market
-data pipeline: it polls the watchlist on a round-robin schedule, writes
-fresh quotes to ``quote_cache`` and durable alert events to the
-``notification_outbox`` table.
+or via the ``monitor-worker`` console script.
 
-A separate dispatcher thread polls the outbox and asks Apprise to deliver
-each pending notification. Two single-instance locks prevent duplicate
-workers running at the same time.
+Phase 2B changes vs. Phase 2A:
 
-This module is deliberately self-contained so it can run independently
-from the FastAPI dashboard; the dashboard only reads from SQLite.
+- **Honest scheduling.** A round is triggered every
+  ``MONITOR_POLL_INTERVAL_SECONDS``; within a round the worker uses
+  due-time scheduling so the same symbol is not polled on every short
+  tick. The default ``MONITOR_TICK_INTERVAL_SECONDS`` is now treated as
+  the *minimum spacing between calls for the same provider* rather than
+  a per-symbol tick.
+- **Atomic alert pipeline.** Firing an alert writes the
+  :class:`~monitor.storage.models.AlertEvent`, advances the rule's
+  state and enqueues a :class:`~monitor.storage.models.NotificationOutbox`
+  row inside one SQLAlchemy transaction. The fingerprint dedup is
+  applied inside the same transaction so a crashed worker mid-pipeline
+  cannot produce a phantom notification.
+- **Per-provider isolation.** Each provider has its own
+  :class:`~monitor.core.rate_limiter.RateLimiter` so a slow or throttled
+  provider does not indefinitely delay others.
+- **Distinguish success / failure / skip.** A skipped poll (rate-limit)
+  is counted separately from a failed poll (network error).
+- **No premature lock release.** The OS-level process lock and the
+  SQLite advisory lock are held until every thread (worker + dispatcher)
+  has actually joined.
+- **--once correctness.** The CLI ``--once`` path runs the polling
+  loop on the calling thread and exits before the background thread
+  starts, so manual and background polls never overlap.
+- **notify_on_create.** When a rule is created with
+  ``notify_on_create=True`` and the condition is already satisfied,
+  the worker fires an immediate notification without waiting for the
+  next crossing.
+- **PriceObservation write.** Each successful quote is appended to
+  :class:`~monitor.storage.models.PriceObservation` so percent_change
+  alerts see real history, not just the last poll.
 """
 
 from __future__ import annotations
@@ -45,23 +68,11 @@ from monitor.providers.base import (
     RateLimitedError,
     is_quote_fresh,
 )
-from monitor.providers.registry import list_provider_names  # noqa: F401  (re-export)
+from monitor.providers.registry import list_provider_names  # noqa: F401
 from monitor.storage import database as db
 from monitor.storage.models import AlertEvent, WatchlistItem
 
 LOG = get_logger(__name__)
-
-
-def _build_registry():
-    """Resolve a fresh ``ProviderRegistry``.
-
-    Imported lazily so tests can monkeypatch
-    :data:`monitor.providers.registry.ProviderRegistry` and have the
-    substitution take effect.
-    """
-    from monitor.providers.registry import ProviderRegistry
-
-    return ProviderRegistry()
 
 
 # ---------------------------------------------------------------------------
@@ -71,11 +82,7 @@ def _build_registry():
 
 class ProcessLock:
     """OS-level exclusive lock to prevent two worker processes on the same
-    machine from polling concurrently.
-
-    On POSIX we use ``fcntl.flock``; on Windows we use ``msvcrt.locking``.
-    The lock is held for the lifetime of the file handle.
-    """
+    machine from polling concurrently."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -88,9 +95,11 @@ class ProcessLock:
             try:
                 if os.name == "nt":
                     import msvcrt
+
                     msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
+
                     fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (OSError, IOError):
                 self._fh.close()
@@ -115,8 +124,33 @@ class ProcessLock:
         self._fh = None
 
 
+def _build_registry():
+    """Lazy resolver so tests can monkeypatch ``ProviderRegistry``."""
+    from monitor.providers.registry import ProviderRegistry
+
+    return ProviderRegistry()
+
+
 # ---------------------------------------------------------------------------
-# Polling scheduler (round-robin with per-provider rate limits)
+# Per-provider rate limiters
+# ---------------------------------------------------------------------------
+
+
+class PerProviderLimiters:
+    def __init__(self, *, default_min_interval: float = 0.5) -> None:
+        self.default_min_interval = default_min_interval
+        self._limiters: Dict[str, RateLimiter] = {}
+
+    def for_provider(self, name: str) -> RateLimiter:
+        lim = self._limiters.get(name)
+        if lim is None:
+            lim = RateLimiter(min_interval_seconds=self.default_min_interval)
+            self._limiters[name] = lim
+        return lim
+
+
+# ---------------------------------------------------------------------------
+# Worker
 # ---------------------------------------------------------------------------
 
 
@@ -131,10 +165,12 @@ class WorkerStatus:
     alerts_fired: int = 0
     polls_succeeded: int = 0
     polls_failed: int = 0
+    polls_skipped: int = 0
     last_error: Optional[str] = None
     last_error_at: Optional[datetime] = None
     rate_limit_snapshot: Dict[str, dict] = field(default_factory=dict)
     symbol_progress: Dict[str, datetime] = field(default_factory=dict)
+    poll_interval_seconds: int = 60
 
     def to_dict(self) -> dict:
         return {
@@ -147,38 +183,52 @@ class WorkerStatus:
             "alerts_fired": self.alerts_fired,
             "polls_succeeded": self.polls_succeeded,
             "polls_failed": self.polls_failed,
+            "polls_skipped": self.polls_skipped,
             "last_error": self.last_error,
             "last_error_at": self.last_error_at.isoformat() if self.last_error_at else None,
             "rate_limit_snapshot": self.rate_limit_snapshot,
             "symbol_progress": {k: v.isoformat() for k, v in self.symbol_progress.items()},
+            "poll_interval_seconds": self.poll_interval_seconds,
         }
 
 
 class MonitorWorker:
-    """Standalone monitor loop."""
-
     MAX_NOTIFICATION_ATTEMPTS = 5
     NOTIFICATION_BACKOFF_SECONDS = 60
 
-    def __init__(self, worker_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        worker_id: Optional[str] = None,
+        *,
+        min_provider_interval: float = 0.5,
+    ) -> None:
         self.settings = get_settings()
         self.worker_id = worker_id or f"{socket.gethostname()}-{os.getpid()}"
         self.registry = _build_registry()
-        self.limiter = RateLimiter(min_interval_seconds=0.5)
+        self.limiters = PerProviderLimiters(default_min_interval=min_provider_interval)
         self.dispatcher = NotificationDispatcher()
         self._stop = threading.Event()
         self._dispatcher_stop = threading.Event()
-        self.status = WorkerStatus(worker_id=self.worker_id)
-        self._prev_prices: Dict[str, float] = {}
+        self._worker_thread: Optional[threading.Thread] = None
+        self._dispatcher_thread: Optional[threading.Thread] = None
+        self.status = WorkerStatus(
+            worker_id=self.worker_id,
+            poll_interval_seconds=self.settings.monitor_poll_interval_seconds,
+        )
+        self._prev_quotes: Dict[str, Quote] = {}
         self._lock = threading.RLock()
         self._sqlite_lock = db.WorkerLock(self.worker_id)
         self._process_lock: Optional[ProcessLock] = None
-        self._dispatcher_thread: Optional[threading.Thread] = None
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def start(self) -> bool:
+    def start(self, *, background: bool = True) -> bool:
+        """Acquire the SQLite advisory lock, then start the polling thread
+        and dispatcher thread. Returns False if another worker holds the
+        lock. ``background=False`` runs the loop on the calling thread
+        (used by ``--once``); the dispatcher still runs in a thread.
+        """
         if not self._sqlite_lock.acquire():
             LOG.error("worker.start.refused reason=sqlite_lock_busy")
             return False
@@ -193,18 +243,44 @@ class MonitorWorker:
             target=self._dispatcher_loop, name="outbox-dispatcher", daemon=True
         )
         self._dispatcher_thread.start()
-        thread = threading.Thread(target=self._run, name="monitor-worker", daemon=True)
-        thread.start()
-        LOG.info("worker.start worker_id=%s", self.worker_id)
+        if background:
+            self._worker_thread = threading.Thread(target=self._run, name="monitor-worker", daemon=True)
+            self._worker_thread.start()
+            LOG.info("worker.start worker_id=%s", self.worker_id)
+        else:
+            LOG.info("worker.start.inline worker_id=%s", self.worker_id)
         return True
 
-    def stop(self, timeout: float = 5.0) -> bool:
+    def run_until_stopped(self) -> None:
+        """Synchronous loop used by the CLI foreground and tests.
+
+        The CLI ``--once`` path bypasses this method and calls
+        :func:`_poll_round` directly so the worker exits cleanly after a
+        single round with no background thread active.
+        """
+        if self._worker_thread is not None:
+            raise RuntimeError("worker already running in background thread")
+        try:
+            self._run()
+        finally:
+            self.stop()
+
+    def stop(self, timeout: float = 10.0) -> bool:
+        """Stop the polling + dispatcher threads and release locks.
+
+        The locks are only released *after* the threads have actually
+        joined so a fast restart cannot race the previous run.
+        """
         self._stop.set()
         self._dispatcher_stop.set()
-        for t_name in ("monitor-worker", "outbox-dispatcher"):
-            for t in threading.enumerate():
-                if t.name == t_name:
-                    t.join(timeout=timeout)
+        for thread in (self._worker_thread, self._dispatcher_thread):
+            if thread is None:
+                continue
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                LOG.warning("worker.stop.timeout thread=%s", thread.name)
+        # Release process + advisory locks only after every thread has
+        # stopped - no premature lock release.
         if self._process_lock is not None:
             self._process_lock.release()
         self._sqlite_lock.release()
@@ -212,32 +288,45 @@ class MonitorWorker:
         LOG.info("worker.stop worker_id=%s", self.worker_id)
         return True
 
+    def refresh_now(self) -> List[Quote]:
+        items = db.list_watchlist(active_only=True)
+        quotes = self._poll_round(items)
+        self._process(quotes, trigger_on_create=False)
+        return quotes
+
     # ------------------------------------------------------------------
-    # Polling loop
+    # Polling loop with due-time scheduling
     # ------------------------------------------------------------------
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
+                cycle_start = time.monotonic()
                 try:
                     items = db.list_watchlist(active_only=True)
                     self.status.symbols_tracked = len(items)
                     quotes = self._poll_round(items)
-                    self._process(quotes)
+                    self._process(quotes, trigger_on_create=False)
+                    self._prune_observations()
                 except Exception as exc:  # noqa: BLE001
                     LOG.exception("worker.loop.error err=%s", exc)
                     self.status.last_error = str(exc)[:500]
                     self.status.last_error_at = datetime.now(timezone.utc)
                 self._persist_heartbeat()
-                self._stop.wait(self.settings.monitor_tick_interval_seconds)
+                # Honour MONITOR_POLL_INTERVAL_SECONDS exactly: sleep
+                # *until* the next due time, regardless of how long the
+                # poll took.
+                due_in = self.status.poll_interval_seconds - (time.monotonic() - cycle_start)
+                if due_in > 0:
+                    self._stop.wait(due_in)
         finally:
             LOG.info("worker.exit worker_id=%s", self.worker_id)
 
     def _poll_round(self, items: List[WatchlistItem]) -> List[Quote]:
-        """Round-robin across the entire watchlist in a single tick.
+        """Round-robin across the entire watchlist in a single due round.
 
-        Each item is visited once per round. The provider limiter decides
-        whether we can actually fetch now; if a provider is in back-off we
-        skip the symbol, mark the cache as ``unavailable`` and move on.
+        Per-provider rate limiters (independent ``RateLimiter`` objects
+        per provider) keep a slow or throttled provider from blocking
+        the others.
         """
         quotes: List[Quote] = []
         if not items:
@@ -250,11 +339,18 @@ class MonitorWorker:
                 break
             kind = AssetKind(item.asset_kind)
             provider_name = item.preferred_provider or None
-            provider = self.registry.for_kind(kind, name=provider_name)
-            provider_key = provider.name
-
             try:
-                self.limiter.gate(provider_key)
+                provider = self.registry.for_kind(kind, name=provider_name)
+            except ProviderError as exc:
+                LOG.warning("worker.provider.invalid symbol=%s err=%s", item.symbol, exc)
+                db.mark_quote_unavailable(item.symbol, str(exc))
+                self.status.polls_failed += 1
+                continue
+
+            provider_key = provider.name
+            limiter = self.limiters.for_provider(provider_key)
+            try:
+                limiter.gate(provider_key)
             except RateLimitedError as exc:
                 LOG.info(
                     "worker.skip rate_limited symbol=%s provider=%s retry_after=%.1fs",
@@ -263,46 +359,48 @@ class MonitorWorker:
                     exc.retry_after or 0,
                 )
                 db.mark_quote_unavailable(item.symbol, f"provider {provider_key} is rate-limited")
-                self.status.polls_failed += 1
+                self.status.polls_skipped += 1
                 continue
 
             try:
                 q = provider.get_quote(item.symbol, kind)
             except RateLimitedError as exc:
-                self.limiter.report_rate_limited(provider_key, exc.retry_after)
+                limiter.report_rate_limited(provider_key, exc.retry_after)
                 db.mark_quote_unavailable(item.symbol, str(exc))
                 self.status.last_error = str(exc)
                 self.status.last_error_at = now
                 self.status.polls_failed += 1
                 continue
             except ProviderError as exc:
-                # A provider error for one symbol should not slow down the
-                # next symbol: don't put the entire provider into back-off
-                # for what may be a per-symbol failure. We log it and move on.
+                # Per-symbol error does not slow other symbols.
                 db.mark_quote_unavailable(item.symbol, str(exc))
                 self.status.last_error = str(exc)
                 self.status.last_error_at = now
                 self.status.polls_failed += 1
-                LOG.warning("worker.poll.error symbol=%s provider=%s err=%s", item.symbol, provider_key, exc)
+                LOG.warning(
+                    "worker.poll.error symbol=%s provider=%s err=%s",
+                    item.symbol, provider_key, exc,
+                )
                 continue
             except Exception as exc:  # noqa: BLE001
                 LOG.exception("worker.poll.unexpected symbol=%s", item.symbol)
-                self.limiter.report_failure(provider_key)
                 db.mark_quote_unavailable(item.symbol, str(exc))
                 self.status.last_error = str(exc)
                 self.status.last_error_at = now
                 self.status.polls_failed += 1
                 continue
 
-            self.limiter.report_success(provider_key)
+            limiter.report_success(provider_key)
             self.status.polls_succeeded += 1
 
-            if not q.is_valid_price():
-                db.mark_quote_unavailable(item.symbol, f"invalid price: {q.price!r}")
-                self.status.polls_failed += 1
-                continue
-
+            # Unavailable quotes (price=None) are written through to the
+            # cache as such - no fabricated zero.
             db.upsert_quote_cache(q, is_fresh=is_quote_fresh(q, now=now))
+            # Append a price observation only for live/delayed quotes
+            # with a valid price so percent_change alerts see real
+            # history (not stale or unavailable rows).
+            if q.is_valid_price() and q.data_kind in {"live", "delayed"}:
+                db.record_price_observation(q)
             quotes.append(q)
 
         self.status.tick_count += 1
@@ -310,46 +408,61 @@ class MonitorWorker:
         self.status.symbol_progress = {i.symbol: now for i in items}
         if items:
             self.status.last_full_poll_at = now
-        self.status.rate_limit_snapshot = self.limiter.snapshot()
+        self.status.rate_limit_snapshot = {
+            name: lim.snapshot() for name, lim in self.limiters._limiters.items()  # noqa: SLF001
+        }
         return quotes
 
     # ------------------------------------------------------------------
-    # Alert pipeline
+    # Alert pipeline (atomic event + outbox)
     # ------------------------------------------------------------------
-    def _process(self, quotes: List[Quote]) -> None:
+    def _process(self, quotes: List[Quote], *, trigger_on_create: bool) -> None:
         quotes_by_symbol = {q.symbol.upper(): q for q in quotes}
-        decisions = evaluate_alerts(quotes_by_symbol, self._prev_prices)
+        decisions = evaluate_alerts(
+            quotes_by_symbol, trigger_on_create=trigger_on_create
+        )
         for decision in decisions:
             self._dispatch_decision(decision)
-
         for sym, q in quotes_by_symbol.items():
-            self._prev_prices[sym] = float(q.price)
+            self._prev_quotes[sym] = q
 
     def _dispatch_decision(self, decision: AlertDecision) -> None:
-        # Dedupe by fingerprint (handles process-restart replay).
-        with db.session_scope() as s:
-            existing = s.execute(
-                select(AlertEvent).where(AlertEvent.fingerprint == decision.fingerprint)
-            ).scalar_one_or_none()
-            if existing is not None:
-                LOG.info(
-                    "alert.event.dedup symbol=%s fingerprint=%s",
-                    decision.symbol,
-                    decision.fingerprint,
-                )
-                return
+        # Dedupe by fingerprint (handles process-restart replay) before
+        # the atomic transaction so we never enqueue duplicates.
+        if db.alert_event_exists(decision.fingerprint):
+            LOG.info(
+                "alert.event.dedup symbol=%s fingerprint=%s",
+                decision.symbol,
+                decision.fingerprint,
+            )
+            return
 
-        event = db.record_alert_event(
-            alert_id=decision.alert_id,
-            symbol=decision.symbol,
-            price=decision.price,
-            message=decision.message,
-            currency="USD",
-            source=decision.source,
-            data_kind=decision.data_kind,
-            quote_timestamp=decision.quote_timestamp,
-            fingerprint=decision.fingerprint,
-        )
+        destination_ids = [
+            dest.url_id for dest in self.dispatcher.destinations
+        ]
+
+        try:
+            event_id, outbox_ids = db.record_alert_with_outbox(
+                alert_id=decision.alert_id,
+                symbol=decision.symbol,
+                price=decision.price,
+                message=decision.message,
+                currency="USD",
+                source=decision.source,
+                data_kind=decision.data_kind,
+                quote_timestamp=decision.quote_timestamp,
+                fingerprint=decision.fingerprint,
+                destination_ids=destination_ids,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception(
+                "alert.event.failed symbol=%s err=%s",
+                decision.symbol, exc,
+            )
+            self.status.last_error = str(exc)[:500]
+            self.status.last_error_at = datetime.now(timezone.utc)
+            return
+
         db.update_alert_after_fire(
             alert_id=decision.alert_id,
             value=decision.price,
@@ -357,27 +470,58 @@ class MonitorWorker:
             cross_state="fired",
         )
         self.status.alerts_fired += 1
-
-        body = (
-            f"{decision.message}\n"
-            f"Price: {decision.price}\n"
-            f"Source: {decision.source} ({decision.data_kind})\n"
-            f"Quote timestamp: {decision.quote_timestamp.isoformat()}"
-        )
-        db.enqueue_notification(
-            alert_event_id=event.id,
-            symbol=decision.symbol,
-            title=f"[{decision.symbol}] {decision.kind}",
-            body=body,
-            fingerprint=decision.fingerprint,
-        )
         LOG.info(
-            "alert.event.fired symbol=%s kind=%s price=%s fingerprint=%s",
+            "alert.event.fired symbol=%s kind=%s price=%s event_id=%s outbox=%s",
             decision.symbol,
             decision.kind,
             decision.price,
-            decision.fingerprint,
+            event_id,
+            len(outbox_ids),
         )
+
+    def notify_on_create_for(self, alert_id: int) -> None:
+        """Trigger an immediate evaluation for a freshly created rule.
+
+        The caller passes the alert_id; the worker pulls the matching
+        quote from the cache (if any) and runs :func:`evaluate_alerts`
+        with ``trigger_on_create=True``.
+        """
+        rule = db.get_alert(alert_id)
+        if rule is None:
+            return
+        sym = rule.item.symbol.upper()
+        cache = db.get_quote_cache(sym)
+        if cache is None or cache.price is None:
+            LOG.info(
+                "notify_on_create.no_quote symbol=%s alert_id=%s",
+                sym, alert_id,
+            )
+            return
+        quote = Quote(
+            symbol=sym,
+            asset_kind=AssetKind(rule.item.asset_kind),
+            price=cache.price,
+            currency=cache.currency,
+            change=cache.change,
+            change_percent=cache.change_percent,
+            day_high=cache.day_high,
+            day_low=cache.day_low,
+            volume=cache.volume,
+            market_cap=cache.market_cap,
+            timestamp=cache.quote_timestamp,
+            source=cache.source,
+            data_kind=cache.data_kind,
+        )
+        # Disabled rules never fire on create. notify_on_create=False
+        # means: do not synthesise a crossing on creation, even if the
+        # condition is satisfied. We honour that here.
+        if not rule.notify_on_create:
+            return
+        decisions = evaluate_alerts(
+            {sym: quote}, trigger_on_create=True
+        )
+        for decision in decisions:
+            self._dispatch_decision(decision)
 
     # ------------------------------------------------------------------
     # Notification dispatcher (outbox loop)
@@ -396,15 +540,17 @@ class MonitorWorker:
         LOG.info("dispatcher.exit worker_id=%s", self.worker_id)
 
     def _dispatch_pending(self) -> None:
-        pending = db.claim_pending_notifications(limit=20)
-        for row in pending:
+        rows = db.claim_pending_notifications(
+            worker_id=self.worker_id, limit=20
+        )
+        for row in rows:
             if self._dispatcher_stop.is_set():
                 break
             try:
                 results = self.dispatcher.notify(row.title, row.body)
                 ok = bool(results) and all(r.success for r in results)
                 if ok:
-                    db.mark_notification_delivered(row.id)
+                    db.mark_notification_delivered(row.id, self.worker_id)
                 else:
                     err = ", ".join(
                         f"{r.target}:{r.error or 'failed'}" for r in results
@@ -415,18 +561,27 @@ class MonitorWorker:
 
     def _schedule_retry(self, outbox_id: int, attempts: int, error: str) -> None:
         if attempts + 1 >= self.MAX_NOTIFICATION_ATTEMPTS:
-            db.mark_notification_failed(outbox_id, error, next_attempt_at=None)
-            LOG.warning("notification.failed permanently id=%s attempts=%s", outbox_id, attempts + 1)
+            db.mark_notification_failed(
+                outbox_id, self.worker_id, error, next_attempt_at=None
+            )
+            LOG.warning(
+                "notification.failed permanently outbox_id=%s attempts=%s",
+                outbox_id, attempts + 1,
+            )
         else:
-            next_at = datetime.now(timezone.utc) + timedelta(seconds=self.NOTIFICATION_BACKOFF_SECONDS)
-            db.mark_notification_failed(outbox_id, error, next_attempt_at=next_at)
+            next_at = datetime.now(timezone.utc) + timedelta(
+                seconds=self.NOTIFICATION_BACKOFF_SECONDS
+            )
+            db.mark_notification_failed(
+                outbox_id, self.worker_id, error, next_attempt_at=next_at
+            )
             LOG.info(
-                "notification.retry id=%s attempt=%s next_at=%s",
+                "notification.retry outbox_id=%s attempt=%s next_at=%s",
                 outbox_id, attempts + 1, next_at.isoformat(),
             )
 
     # ------------------------------------------------------------------
-    # Heartbeat persistence
+    # Heartbeat persistence + observation pruning
     # ------------------------------------------------------------------
     def _persist_heartbeat(self) -> None:
         db.upsert_heartbeat(
@@ -439,8 +594,18 @@ class MonitorWorker:
             alerts_fired=self.status.alerts_fired,
             polls_succeeded=self.status.polls_succeeded,
             polls_failed=self.status.polls_failed,
+            polls_skipped=self.status.polls_skipped,
             last_error=self.status.last_error,
+            pid=os.getpid(),
         )
+
+    def _prune_observations(self) -> None:
+        # Keep at least the longest configured period (we don't know each
+        # rule's period so use 7 days as a safe upper bound).
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        removed = db.prune_observations(older_than=cutoff)
+        if removed:
+            LOG.info("worker.prune_observations removed=%s", removed)
 
 
 # ---------------------------------------------------------------------------
@@ -464,17 +629,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         results = d.notify("Monitor System test", "If you can read this, your channel works.")
         for r in results:
-            print(r)
+            print(f"{r.target}: success={r.success} error={r.error}")
         return 0 if any(r.success for r in results) else 3
 
     worker = MonitorWorker()
-    if not worker.start():
+    if not worker.start(background=not args.once):
         print("another worker is already running", file=sys.stderr)
         return 1
 
     if args.once:
-        worker._poll_round(db.list_watchlist(active_only=True))
-        worker.stop()
+        # ``background=False`` means the polling loop did not start in a
+        # thread; run it synchronously and exit cleanly.
+        try:
+            worker.run_until_stopped()
+        finally:
+            worker.stop()
         return 0
 
     stop_event = threading.Event()

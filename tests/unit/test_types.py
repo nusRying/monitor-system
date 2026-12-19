@@ -1,4 +1,4 @@
-"""Unit tests for the asset-kind helper and freshness/validation helpers."""
+"""Tests for asset-kind inference, quote validation and market hours."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +36,7 @@ def test_quote_validity():
         Quote("AAPL", AssetKind.STOCK, price=float("nan"), currency="USD", timestamp=now),
         Quote("AAPL", AssetKind.STOCK, price=float("inf"), currency="USD", timestamp=now),
         Quote("AAPL", AssetKind.STOCK, price=150.0, currency="WAYTOOLONG", timestamp=now),
+        Quote("AAPL", AssetKind.STOCK, price=None, currency="USD", timestamp=now),
     ]
     for b in bad:
         assert b.is_valid_price() is False
@@ -55,10 +56,30 @@ def test_quote_freshness():
     assert is_quote_fresh(stale, now=now) is False
 
 
-def test_us_market_open():
-    # Saturday -> closed
-    saturday = datetime(2025, 1, 11, 15, 0, tzinfo=timezone.utc)  # 10:00 ET
-    assert is_us_market_open(saturday) is False
-    # Friday 14:30 ET -> open
-    friday = datetime(2025, 1, 10, 19, 30, tzinfo=timezone.utc)  # 14:30 ET
+def test_us_market_open_dst_winter():
+    # January 10 2025 is a Friday. EST = UTC-5. 14:30 UTC = 09:30 ET.
+    friday = datetime(2025, 1, 10, 14, 30, tzinfo=timezone.utc)
     assert is_us_market_open(friday) is True
+
+
+def test_us_market_open_dst_summer():
+    # July 11 2025 is a Friday. EDT = UTC-4. 14:30 UTC = 10:30 ET.
+    friday = datetime(2025, 7, 11, 14, 30, tzinfo=timezone.utc)
+    assert is_us_market_open(friday) is True
+
+
+def test_us_market_open_saturday_closed():
+    saturday = datetime(2025, 1, 11, 15, 0, tzinfo=timezone.utc)
+    assert is_us_market_open(saturday) is False
+
+
+def test_us_market_open_after_hours():
+    # 22:00 UTC = 17:00 ET -> closed.
+    after = datetime(2025, 1, 10, 22, 0, tzinfo=timezone.utc)
+    assert is_us_market_open(after) is False
+
+
+def test_us_market_open_pre_open():
+    # 13:00 UTC = 08:00 ET -> pre-open.
+    pre = datetime(2025, 1, 10, 13, 0, tzinfo=timezone.utc)
+    assert is_us_market_open(pre) is False
