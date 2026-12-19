@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Monitor System</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <h1>Monitor System</h1>
+    <p class="muted">US stocks, ETFs and cryptocurrencies. Live data from public providers.</p>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="watchlist" class="active">Watchlist</button>
+    <button data-tab="quotes">Live Quotes</button>
+    <button data-tab="alerts">Alerts</button>
+    <button data-tab="portfolio">Portfolio</button>
+    <button data-tab="status">Status</button>
+  </nav>
+
+  <main>
+    <section id="tab-watchlist" class="panel active">
+      <h2>Watchlist</h2>
+      <form id="add-form" autocomplete="off">
+        <input name="symbol" placeholder="AAPL or COIN:bitcoin" required />
+        <select name="asset_kind">
+          <option value="">(auto)</option>
+          <option value="stock">stock</option>
+          <option value="etf">etf</option>
+          <option value="crypto">crypto</option>
+        </select>
+        <input name="display_name" placeholder="optional display name" />
+        <button type="submit">Add</button>
+      </form>
+      <table id="watchlist-table">
+        <thead><tr><th>Symbol</th><th>Kind</th><th>Name</th><th>Note</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-quotes" class="panel">
+      <h2>Live Quotes</h2>
+      <div class="muted" id="quotes-meta"></div>
+      <table id="quotes-table">
+        <thead><tr>
+          <th>Symbol</th><th>Price</th><th>Change %</th><th>Day high</th><th>Day low</th><th>Volume</th><th>Source</th><th>Kind</th><th>As of</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-alerts" class="panel">
+      <h2>Alerts</h2>
+      <form id="alert-form" autocomplete="off">
+        <input name="symbol" placeholder="Symbol on watchlist" required />
+        <input name="name" placeholder="Alert name" required />
+        <select name="kind">
+          <option value="price_above">price above</option>
+          <option value="price_below">price below</option>
+          <option value="percent_change">% change</option>
+        </select>
+        <input name="threshold" type="number" step="any" placeholder="Threshold" required />
+        <select name="direction">
+          <option value="above">above</option>
+          <option value="below">below</option>
+          <option value="up">up</option>
+          <option value="down">down</option>
+        </select>
+        <button type="submit">Add alert</button>
+      </form>
+      <h3>Active rules</h3>
+      <table id="alerts-table">
+        <thead><tr><th>Symbol</th><th>Name</th><th>Kind</th><th>Threshold</th><th>Direction</th><th>Enabled</th><th>Last fired</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <h3>Recent events</h3>
+      <table id="alert-events-table">
+        <thead><tr><th>When</th><th>Symbol</th><th>Price</th><th>Message</th><th>Notified</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-portfolio" class="panel">
+      <h2>Portfolio</h2>
+      <form id="position-form" autocomplete="off">
+        <input name="symbol" placeholder="Symbol on watchlist" required />
+        <input name="quantity" type="number" step="any" placeholder="Quantity" required />
+        <input name="cost_basis" type="number" step="any" placeholder="Total cost" required />
+        <input name="currency" placeholder="USD" value="USD" />
+        <input name="note" placeholder="Note (optional)" />
+        <button type="submit">Save position</button>
+      </form>
+      <table id="portfolio-table">
+        <thead><tr>
+          <th>Symbol</th><th>Qty</th><th>Avg cost</th><th>Last</th><th>Market value</th><th>Unrealised P&L</th><th>%</th><th>Source</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="portfolio-totals" class="muted"></div>
+    </section>
+
+    <section id="tab-status" class="panel">
+      <h2>Monitor Status</h2>
+      <pre id="status-json">loading...</pre>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

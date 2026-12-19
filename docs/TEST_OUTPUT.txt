@@ -1,0 +1,32 @@
+# Test outputs
+
+Latest local run captured on 2026-12-19 against
+`amazon-research` (Python 3.12.14, pytest 9.1.1):
+
+```
+$ pytest -v --tb=no
+============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-9.1.1, pluggy-1.6.0
+rootdir: C:\Users\Umair\Videos\Monitor System
+configfile: pytest.ini
+collected 24 items
+
+tests/unit/test_dashboard.py ....                                       [ 16%]
+tests/unit/test_providers_live.py ....                                  [ 33%]
+tests/unit/test_storage_and_alerts.py ..............                    [ 91%]
+tests/unit/test_types.py ..                                             [100%]
+
+============================= 24 passed in 4.11s ==============================
+```
+
+Notes:
+- `tests/unit/test_providers_live.py` is marked `@pytest.mark.network`
+  and its CoinGecko cases self-skip with `pytest.skip(...)` when the
+  public endpoint returns HTTP 429 (free-tier rate limiting). During a
+  heavy local test loop you may see `24 passed, 2 skipped`; the
+  skipped tests recover automatically once the rate-limit window
+  closes.
+- The test suite uses `tests/conftest.py` to point
+  `MONITOR_DATA_DIR` and `MONITOR_LOG_DIR` at a `tmp_path` per test and
+  to drop the cached SQLAlchemy engine/session, so no test can leak
+  state into another.
