@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class Base(DeclarativeBase):
@@ -441,6 +441,28 @@ class NewsItem(Base):
             "published_at": self.published_at.isoformat() if self.published_at else None,
             "captured_at": self.captured_at.isoformat() if self.captured_at else None,
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B - scan error log (drives the "Insufficient data" tab).
+# ---------------------------------------------------------------------------
+
+
+class ScanError(Base):
+    """One line per scanner failure; powers the dashboard table."""
+
+    __tablename__ = "scan_errors"
+    __table_args__ = (
+        Index("ix_scan_errors_kind_ts", "asset_kind", "captured_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    asset_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False, index=True
+    )
 
 
 class ResearchReport(Base):

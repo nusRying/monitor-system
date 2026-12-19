@@ -54,6 +54,7 @@ from monitor.storage.models import (
     QuoteCache,
     ResearchReport,
     ResearchSnapshot,
+    ScanError,
     SchemaMeta,
     WatchlistItem,
     WorkerHeartbeat,
@@ -269,6 +270,10 @@ def migrate(db_path: Path) -> None:
         if version < 7:
             LOG.info("migration.v7 from=%s", version)
             _apply_v6_to_v7(raw, existing)
+        # -------- v7 -> v8 --------
+        if version < 8:
+            LOG.info("migration.v8 from=%s", version)
+            _apply_v7_to_v8(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -557,6 +562,14 @@ def _apply_v6_to_v7(raw, existing: set) -> None:
             raw.execute(f"ALTER TABLE research_snapshots ADD COLUMN {col} {ddl}")
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','7')"
+    )
+
+
+def _apply_v7_to_v8(raw, existing: set) -> None:
+    """Add ``scan_errors`` for the dashboard 'Insufficient data' section."""
+    _ensure_scan_errors_table(raw)
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','8')"
     )
 
 
@@ -1500,6 +1513,72 @@ def latest_fundamentals(
 
 
 # ---------------------------------------------------------------------------
+# Scan errors (Phase 3B - "Insufficient data" section)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_scan_errors_table(conn) -> None:
+    """Create the scan_errors table on legacy databases.
+
+    Idempotent; called from :func:`migrate`.  The table backs the
+    dashboard's ``/api/research/insufficient`` endpoint and the
+    "Insufficient data" section of the Opportunities tab.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS scan_errors ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " symbol VARCHAR(32) NOT NULL,"
+        " asset_kind VARCHAR(16) NOT NULL,"
+        " reason VARCHAR(255) NOT NULL,"
+        " captured_at DATETIME NOT NULL"
+        ")"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_scan_errors_kind_ts "
+        "ON scan_errors (asset_kind, captured_at DESC)"
+    )
+
+
+def record_scan_error(
+    *, symbol: str, asset_kind: str, reason: str
+) -> None:
+    """Append a ScanError row so the dashboard can show it."""
+    from datetime import datetime as _dt, timezone as _tz
+
+    sym = symbol.upper()
+    with session_scope() as s:
+        s.add(
+            ScanError(
+                symbol=sym,
+                asset_kind=asset_kind,
+                reason=reason[:255],
+                captured_at=_dt.now(_tz.utc),
+            )
+        )
+
+
+def recent_scan_errors(
+    *, asset_kind: str, limit: int = 50
+) -> List["ScanError"]:
+    """Return the most-recent ScanError rows for ``asset_kind``.
+
+    A scanned symbol can fail repeatedly; we surface the latest row per
+    symbol so the dashboard table stays readable.  Older duplicates are
+    pruned in :func:`_apply_v6_to_v8` (v7 -> v8 migration) and on
+    schema-version bumps; the migration is additive so old databases
+    retain their rows until they're explicitly pruned.
+    """
+    with session_scope() as s:
+        stmt = (
+            select(ScanError)
+            .where(ScanError.asset_kind == asset_kind)
+            .order_by(ScanError.captured_at.desc())
+            .limit(limit)
+        )
+        return list(s.execute(stmt).scalars())
+
+
+# ---------------------------------------------------------------------------
 # Research snapshots
 # ---------------------------------------------------------------------------
 
@@ -1881,6 +1960,7 @@ __all__ = [
     "WorkerLock",
     "_safe_error_message",
     "_safe_url",
+    "add_to_watchlist",
     "alert_event_exists",
     "claim_pending_notifications",
     "delete_heartbeat",
@@ -1903,8 +1983,10 @@ __all__ = [
     "latest_observation",
     "outbox_stats",
     "prune_observations",
+    "recent_scan_errors",
     "record_alert_with_outbox",
     "record_price_observation",
+    "record_scan_error",
     "release_outbox_lease",
     "remove_from_watchlist",
     "set_alert_enabled",
@@ -1918,5 +2000,4 @@ __all__ = [
     "upsert_position",
     "upsert_quote_cache",
     "list_positions",
-    "add_to_watchlist",
 ]

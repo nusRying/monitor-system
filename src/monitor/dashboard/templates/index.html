@@ -172,10 +172,23 @@
       <pre id="op-scan-result" class="muted"></pre>
       <table id="op-table">
         <thead><tr>
-          <th>Class</th><th>Symbol</th><th>Overall</th><th>Valuation</th><th>Quality</th><th>Growth</th><th>Momentum</th><th>Risk</th><th>Data %</th><th>Complete</th><th>Notes</th>
+          <th>Class</th><th>Symbol</th><th>Overall</th><th>Valuation</th><th>Quality</th><th>Growth</th><th>Momentum</th><th>Risk</th><th>Data %</th><th>Complete</th><th>Notes</th><th>Actions</th>
         </tr></thead>
         <tbody></tbody>
       </table>
+      <h3>Insufficient data</h3>
+      <p class="muted">Symbols excluded from the ranking because the
+        scanner could not collect enough price history, fundamentals or
+        ratios. Adding them to the watchlist will mark them for the
+        next scheduled scan.</p>
+      <table id="op-insufficient-table">
+        <thead><tr>
+          <th>Class</th><th>Symbol</th><th>Reason</th><th>Actions</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <h3>Universe configuration</h3>
+      <pre id="op-universe" class="muted"></pre>
     </section>
 
     <section id="tab-fundamentals" class="panel">

@@ -660,6 +660,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser("monitor-worker")
     parser.add_argument("--once", action="store_true", help="run a single round and exit (for tests)")
     parser.add_argument("--notify-test", action="store_true", help="send a single test notification and exit")
+    parser.add_argument(
+        "--with-research-scheduler",
+        action="store_true",
+        help="also start the persistent research scheduler (Phase 3B)",
+    )
+    parser.add_argument(
+        "--research-scheduler-only",
+        action="store_true",
+        help="start only the research scheduler, not the polling worker",
+    )
     args = parser.parse_args(argv)
 
     if args.notify_test:
@@ -674,9 +684,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"{r.target}: success={r.success} error={r.error}")
         return 0 if any(r.success for r in results) else 3
 
+    scheduler = None
+    if args.with_research_scheduler or args.research_scheduler_only:
+        from monitor.research.scheduler import ResearchScheduler
+
+        scheduler = ResearchScheduler()
+        if not scheduler.start():
+            print("research scheduler already running", file=sys.stderr)
+            scheduler = None
+        else:
+            print("research scheduler started")
+
+    if args.research_scheduler_only:
+        stop_event = threading.Event()
+
+        def _handle_only(_signum, _frame):
+            stop_event.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _handle_only)
+            except (ValueError, OSError):
+                pass
+        try:
+            while not stop_event.is_set():
+                time.sleep(0.5)
+        finally:
+            if scheduler is not None:
+                scheduler.stop()
+        return 0
+
     worker = MonitorWorker()
     if not worker.start(background=not args.once):
         print("another worker is already running", file=sys.stderr)
+        if scheduler is not None:
+            scheduler.stop()
         return 1
 
     if args.once:
@@ -686,6 +728,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             worker.run_until_stopped()
         finally:
             worker.stop()
+            if scheduler is not None:
+                scheduler.stop()
         return 0
 
     stop_event = threading.Event()
@@ -705,6 +749,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             time.sleep(0.5)
     finally:
         worker.stop()
+        if scheduler is not None:
+            scheduler.stop()
     return 0
 
 

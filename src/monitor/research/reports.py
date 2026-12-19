@@ -81,10 +81,16 @@ def build_weekly_payload(
     """Build a weekly summary. ``score_changes`` lists rows like
     ``{symbol, class, previous_score, current_score, delta}`` so the
     dashboard can render top movers.
+
+    The ``period_label`` uses the ISO 8601 week (``%G`` / ``%V``) so it
+    matches :func:`monitor.research.scheduler._period_label` byte for
+    byte - the scheduler uses that label for the dedup check.
     """
     now = datetime.now(timezone.utc)
+    iso = now.isocalendar()
+    period_label = f"weekly-{iso.year}-{iso.week:02d}"
     return ReportPayload(
-        period_label=f"weekly-{now.strftime('%Y-%W')}",
+        period_label=period_label,
         candidates=[
             *({"class": "equity", **d} for d in top_equities),
             *({"class": "etf", **d} for d in top_etfs),

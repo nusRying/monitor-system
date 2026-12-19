@@ -793,10 +793,26 @@ def scan_universe(
         if err is not None:
             report.skipped += 1
             report.skipped_detail.append(err)
+            try:
+                db.record_scan_error(
+                    symbol=sym,
+                    asset_kind=asset_kind,
+                    reason=err.reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("scanner.record_scan_error_failed symbol=%s err=%s", sym, exc)
             continue
         if score is None:
             report.skipped += 1
             report.skipped_detail.append(ScanError(sym, "score_unavailable"))
+            try:
+                db.record_scan_error(
+                    symbol=sym,
+                    asset_kind=asset_kind,
+                    reason="score_unavailable",
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("scanner.record_scan_error_failed symbol=%s err=%s", sym, exc)
             continue
         report.persisted += 1
         if score.is_actionable:

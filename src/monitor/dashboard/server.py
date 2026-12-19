@@ -863,6 +863,63 @@ def _register_routes(app: FastAPI) -> None:
             ]
         }
 
+    @app.get("/api/research/insufficient")
+    def insufficient(
+        asset_kind: str = "stock",
+        limit: int = 50,
+        _: None = Depends(_require_auth),
+    ):
+        """Return the most-recent insufficient-data ScanErrors for an asset kind.
+
+        The dashboard uses this to populate the "Insufficient data"
+        section on the Opportunities tab. Each row carries the symbol,
+        the reason (typically ``insufficient price history``) and the
+        asset kind so the table can show all classes in one place.
+        """
+        if asset_kind not in {"stock", "etf", "crypto"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown asset_kind '{asset_kind}'",
+            )
+        rows = db.recent_scan_errors(asset_kind=asset_kind, limit=limit)
+        return [
+            {
+                "symbol": r.symbol,
+                "asset_kind": r.asset_kind,
+                "reason": r.reason,
+                "captured_at": r.captured_at.isoformat() if r.captured_at else None,
+            }
+            for r in rows
+        ]
+
+    @app.get("/api/research/universe")
+    def universe(_: None = Depends(_require_auth)):
+        """Return the current research universe + scheduler settings."""
+        from monitor.research import config as research_config
+
+        universes = research_config.effective_universes()
+        return {
+            "universes": universes,
+            "schedule": research_config.schedule_for(),
+            "scanner": research_config.scanner_settings(),
+            "config_path": str(research_config.CONFIG_PATH),
+        }
+
+    @app.post("/api/research/scheduler/once")
+    def scheduler_once(
+        body: Optional[dict] = None,
+        _: None = Depends(_require_auth),
+    ):
+        """Trigger a synchronous daily + weekly report cycle."""
+        from monitor.research.scheduler import ResearchScheduler
+
+        body = body or {}
+        run_daily = bool(body.get("daily", True))
+        run_weekly = bool(body.get("weekly", True))
+        scheduler = ResearchScheduler()
+        results = scheduler.run_once_now(daily=run_daily, weekly=run_weekly)
+        return {"ok": True, "results": results}
+
 
 # ---------------------------------------------------------------------------
 # Helpers

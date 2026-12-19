@@ -552,8 +552,8 @@ async function refreshOpportunities() {
     const tr = document.createElement('tr');
     cell(tr, s.asset_kind || '');
     cell(tr, s.symbol);
-    const overallTd = cell(tr, s.overall_score?.toFixed?.(1) ?? 'n/a');
-    if (s.is_complete) overallTd.classList.add('up'); else overallTd.classList.add('warn');
+    const overallTd = cell(tr, (s.overall_score ?? s.model_score)?.toFixed?.(1) ?? 'n/a');
+    if (s.is_actionable) overallTd.classList.add('up'); else overallTd.classList.add('warn');
     cell(tr, s.valuation_score?.toFixed?.(0) ?? '-');
     cell(tr, s.quality_score?.toFixed?.(0) ?? '-');
     cell(tr, s.growth_score?.toFixed?.(0) ?? '-');
@@ -561,14 +561,124 @@ async function refreshOpportunities() {
     cell(tr, s.risk_score?.toFixed?.(0) ?? '-');
     const compTd = cell(tr, ((s.data_completeness || 0) * 100).toFixed(0) + '%');
     if (s.data_completeness < 0.6) compTd.classList.add('warn');
-    cell(tr, s.is_complete ? 'yes' : 'no');
+    cell(tr, s.is_actionable ? 'yes' : 'no');
     const notes = [
       ...(s.positives || []),
       ...(s.negatives || []),
     ].slice(0, 3);
     cell(tr, notes.join('; '));
+    const actionsTd = document.createElement('td');
+    actionsTd.appendChild(makeWatchlistButton(s.symbol, s.asset_kind));
+    actionsTd.appendChild(makeAlertButton(s.symbol, s.asset_kind));
+    tr.appendChild(actionsTd);
     tbody.appendChild(tr);
   }
+  await refreshInsufficientData(assetKind);
+  await refreshUniverse();
+}
+
+async function refreshInsufficientData(assetKind) {
+  const tbody = document.querySelector('#op-insufficient-table tbody');
+  if (!tbody) return;
+  tbody.replaceChildren();
+  try {
+    const data = await apiGet(`/api/research/insufficient?asset_kind=${assetKind}&limit=20`);
+    if (!data || !data.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      setText(td, 'No skipped symbols recorded.');
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const row of data) {
+      const tr = document.createElement('tr');
+      cell(tr, row.asset_kind);
+      cell(tr, row.symbol);
+      cell(tr, row.reason);
+      const actionsTd = document.createElement('td');
+      actionsTd.appendChild(makeWatchlistButton(row.symbol, row.asset_kind));
+      actionsTd.appendChild(makeAlertButton(row.symbol, row.asset_kind));
+      tr.appendChild(actionsTd);
+      tbody.appendChild(tr);
+    }
+  } catch (err) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    setText(td, 'error: ' + err.message);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+}
+
+async function refreshUniverse() {
+  const target = document.getElementById('op-universe');
+  if (!target) return;
+  try {
+    const data = await apiGet('/api/research/universe');
+    const lines = [];
+    lines.push('config_path: ' + (data.config_path || '(defaults)'));
+    for (const kind of ['stock', 'etf', 'crypto']) {
+      const u = (data.universes || {})[kind] || [];
+      lines.push(`${kind} (${u.length}): ${u.slice(0, 12).join(', ')}${u.length > 12 ? ', ...' : ''}`);
+    }
+    lines.push('schedule: ' + JSON.stringify(data.schedule || {}));
+    setText(target, lines.join('\n'));
+  } catch (err) {
+    setText(target, 'error: ' + err.message);
+  }
+}
+
+function makeWatchlistButton(symbol, assetKind) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  setText(btn, '+ Watchlist');
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      await apiSend('/api/watchlist', 'POST', {
+        symbol: symbol,
+        asset_kind: assetKind,
+      });
+      setText(btn, 'added');
+    } catch (err) {
+      setText(btn, 'err');
+      btn.title = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  return btn;
+}
+
+function makeAlertButton(symbol, assetKind) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  setText(btn, '+ Alert');
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      await apiSend('/api/alerts', 'POST', {
+        symbol: symbol,
+        name: `${symbol} price > 5% change`,
+        kind: 'percent_change',
+        threshold: 5.0,
+        direction: 'up',
+        mode: 'recurring',
+        period_seconds: 86400,
+        notify_on_create: false,
+      });
+      setText(btn, 'added');
+    } catch (err) {
+      setText(btn, 'err');
+      btn.title = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  return btn;
 }
 
 document.getElementById('op-filter').addEventListener('submit', (e) => { e.preventDefault(); refreshOpportunities(); });

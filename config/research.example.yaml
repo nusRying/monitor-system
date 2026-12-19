@@ -1,0 +1,54 @@
+# Example research configuration.
+#
+# Copy this file to ``research.yaml`` and adjust the lists to point at the
+# symbols you actually want scanned.  Anything you leave blank falls back
+# to the hard-coded defaults shipped in
+# :mod:`monitor.research.models.scanner`.
+#
+# Environment overrides take precedence over this file:
+#   MONITOR_RESEARCH_STOCK_UNIVERSE   comma-separated tickers
+#   MONITOR_RESEARCH_ETF_UNIVERSE     comma-separated tickers
+#   MONITOR_RESEARCH_CRYPTO_UNIVERSE  comma-separated coin ids (e.g.
+#                                     COIN:bitcoin,COIN:ethereum)
+
+universes:
+  stock:
+    - AAPL
+    - MSFT
+    - GOOGL
+    - AMZN
+    - META
+    - NVDA
+    - AMD
+    - AVGO
+    - TSM
+    - JPM
+    - XOM
+    - JNJ
+    - UNH
+    - LLY
+  etf:
+    - SPY
+    - QQQ
+    - VOO
+    - VTI
+    - DIA
+    - IWM
+    - XLK
+    - AGG
+  crypto:
+    - COIN:bitcoin
+    - COIN:ethereum
+    - COIN:solana
+    - COIN:binancecoin
+    - COIN:cardano
+
+schedule:
+  daily_hour_utc: 6            # 0-23, UTC
+  weekly_day: 0                # 0=Monday ... 6=Sunday
+  weekly_hour_utc: 6           # 0-23, UTC
+  telegram_enabled: true       # push the report to MONITOR_APPRISE_URLS
+
+scanner:
+  min_history_bars: 250
+  crypto_min_history_bars: 90

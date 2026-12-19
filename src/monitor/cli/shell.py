@@ -146,6 +146,64 @@ def _schema(parser: argparse._SubParsersAction) -> None:
     p.set_defaults(func=_cmd_schema)
 
 
+def _research_scan(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "research-scan",
+        help="run a synchronous research scan using the configured universes",
+    )
+    p.add_argument(
+        "--kind",
+        choices=["stock", "etf", "crypto"],
+        default=None,
+        help="restrict to a single asset class; default scans all configured universes",
+    )
+    p.add_argument(
+        "--min-history-bars",
+        type=int,
+        default=None,
+        help="override the configured min_history_bars for this run",
+    )
+    p.set_defaults(func=_cmd_research_scan)
+
+
+def _research_scheduler(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "research-scheduler",
+        help="start the persistent research scheduler (Ctrl-C to stop)",
+    )
+    p.add_argument(
+        "--once",
+        action="store_true",
+        help="run a single daily + weekly cycle on the calling thread and exit",
+    )
+    p.set_defaults(func=_cmd_research_scheduler)
+
+
+def _research_report(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "research-report",
+        help="list the most recent research reports",
+    )
+    p.add_argument("--limit", type=int, default=5)
+    p.set_defaults(func=_cmd_research_report)
+
+
+def _research_universe(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "research-universe",
+        help="print the active research universes (env vars override YAML)",
+    )
+    p.set_defaults(func=_cmd_research_universe)
+
+
+def _research_config(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "research-config",
+        help="print the research YAML + scheduler config",
+    )
+    p.set_defaults(func=_cmd_research_config)
+
+
 def main(argv: List[str] | None = None) -> int:
     configure_logging()
     parser = argparse.ArgumentParser("monitor-cli")
@@ -154,6 +212,8 @@ def main(argv: List[str] | None = None) -> int:
         _add, _list, _remove, _quote, _alert, _alerts_list, _alert_disable,
         _alert_enable, _alert_delete, _position, _worker, _notify_test,
         _prune, _default_watchlist, _schema,
+        _research_scan, _research_scheduler, _research_report,
+        _research_universe, _research_config,
     ):
         fn(sub)
     args = parser.parse_args(argv)
@@ -378,6 +438,100 @@ def _cmd_schema(args: argparse.Namespace) -> int:
         ).fetchall()
         for r in rows:
             print(f"table={r[0]}")
+    return 0
+
+
+def _cmd_research_scan(args: argparse.Namespace) -> int:
+    from monitor.research import config as research_config
+    from monitor.research.models.scanner import scan_universe
+
+    universes = research_config.effective_universes()
+    scanner = research_config.scanner_settings()
+    min_bars = args.min_history_bars or scanner.get("min_history_bars", 250)
+    kinds = [args.kind] if args.kind else [k for k, v in universes.items() if v]
+    for kind in kinds:
+        if kind not in universes or not universes[kind]:
+            print(f"kind={kind}: universe is empty; skipping", file=sys.stderr)
+            continue
+        report = scan_universe(
+            universes[kind],
+            asset_kind=kind,
+            min_history_bars=min_bars,
+        )
+        print(
+            f"kind={kind} scanned={report.scanned} persisted={report.persisted} "
+            f"skipped={report.skipped} actionable={report.actionable}"
+        )
+        for err in report.skipped_detail[:5]:
+            print(f"  skipped: {err.symbol} -> {err.reason}")
+    return 0
+
+
+def _cmd_research_scheduler(args: argparse.Namespace) -> int:
+    from monitor.research.scheduler import ResearchScheduler
+
+    scheduler = ResearchScheduler()
+    if args.once:
+        result = scheduler.run_once_now()
+        print(f"ran_once result={result}")
+        return 0
+    if not scheduler.start():
+        print("scheduler already running", file=sys.stderr)
+        return 1
+    print("scheduler started; press Ctrl-C to stop")
+    try:
+        import signal
+        import time as _time
+
+        stop_event = scheduler._stop
+
+        def _handle(_sig, _frame):
+            stop_event.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _handle)
+            except (ValueError, OSError):
+                pass
+        while not stop_event.is_set():
+            _time.sleep(0.5)
+    finally:
+        scheduler.stop()
+    return 0
+
+
+def _cmd_research_report(args: argparse.Namespace) -> int:
+    from monitor.storage.database import latest_reports
+
+    rows = latest_reports(limit=args.limit)
+    for r in rows:
+        print(
+            f"#{r.id:<4} period={r.period:<6} range={r.period_start.isoformat()} -> "
+            f"{r.period_end.isoformat()} v={r.scoring_model_version} "
+            f"delivered={bool(r.delivered)}"
+        )
+    return 0
+
+
+def _cmd_research_universe(args: argparse.Namespace) -> int:
+    from monitor.research import config as research_config
+
+    universes = research_config.effective_universes()
+    for kind in ("stock", "etf", "crypto"):
+        syms = universes.get(kind, [])
+        print(f"{kind} ({len(syms)}): {', '.join(syms[:12])}{'...' if len(syms) > 12 else ''}")
+    return 0
+
+
+def _cmd_research_config(args: argparse.Namespace) -> int:
+    import json as _json
+
+    from monitor.research import config as research_config
+
+    cfg = research_config.get_research_config()
+    print(f"config_path={research_config.CONFIG_PATH}")
+    print(f"exists={research_config.CONFIG_PATH.exists()}")
+    print(_json.dumps(cfg, indent=2, default=str))
     return 0
 
 
