@@ -528,8 +528,173 @@ async function refreshAll() {
     refreshPortfolio(),
     refreshStatus(),
     refreshOutbox(),
+    refreshOpportunities(),
+    refreshReports(),
   ]);
 }
 
 refreshAll();
 setInterval(refreshAll, 15000);
+
+// ------------------------------------------------------------------
+// Phase 3 - opportunities / fundamentals / technical / crypto / news
+// ------------------------------------------------------------------
+
+async function refreshOpportunities() {
+  const assetKind = (document.querySelector('#op-filter select[name=asset_kind]') || {}).value || 'stock';
+  const minScore = parseFloat((document.querySelector('#op-filter input[name=min_score]') || {}).value || '0') || 0;
+  const minComp = parseFloat((document.querySelector('#op-filter input[name=min_completeness]') || {}).value || '0') || 0;
+  const params = new URLSearchParams({ asset_kind: assetKind, min_score: String(minScore), min_completeness: String(minComp), limit: '25' });
+  const data = await apiGet('/api/research/opportunities?' + params.toString());
+  const tbody = document.querySelector('#op-table tbody');
+  tbody.replaceChildren();
+  for (const s of data || []) {
+    const tr = document.createElement('tr');
+    cell(tr, s.asset_kind || '');
+    cell(tr, s.symbol);
+    const overallTd = cell(tr, s.overall_score?.toFixed?.(1) ?? 'n/a');
+    if (s.is_complete) overallTd.classList.add('up'); else overallTd.classList.add('warn');
+    cell(tr, s.valuation_score?.toFixed?.(0) ?? '-');
+    cell(tr, s.quality_score?.toFixed?.(0) ?? '-');
+    cell(tr, s.growth_score?.toFixed?.(0) ?? '-');
+    cell(tr, s.momentum_score?.toFixed?.(0) ?? '-');
+    cell(tr, s.risk_score?.toFixed?.(0) ?? '-');
+    const compTd = cell(tr, ((s.data_completeness || 0) * 100).toFixed(0) + '%');
+    if (s.data_completeness < 0.6) compTd.classList.add('warn');
+    cell(tr, s.is_complete ? 'yes' : 'no');
+    const notes = [
+      ...(s.positives || []),
+      ...(s.negatives || []),
+    ].slice(0, 3);
+    cell(tr, notes.join('; '));
+    tbody.appendChild(tr);
+  }
+}
+
+document.getElementById('op-filter').addEventListener('submit', (e) => { e.preventDefault(); refreshOpportunities(); });
+
+document.getElementById('op-scan').addEventListener('click', async () => {
+  const out = document.getElementById('op-scan-result');
+  setText(out, 'scanning...');
+  try {
+    const data = await apiSend('/api/research/scan', 'POST', {});
+    const lines = [];
+    for (const kind of Object.keys(data)) {
+      lines.push(`${kind}: scanned=${data[kind].scanned} skipped=${data[kind].skipped} snapshots=${data[kind].snapshots.length}`);
+    }
+    setText(out, lines.join('\n'));
+    refreshOpportunities();
+  } catch (err) {
+    setText(out, 'error: ' + err.message);
+  }
+});
+
+document.getElementById('fundamentals-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const symbol = e.target.symbol.value.trim();
+  if (!symbol) return;
+  const out = document.getElementById('fundamentals-content');
+  setText(out, 'loading...');
+  try {
+    const data = await apiGet('/api/research/fundamentals/' + encodeURIComponent(symbol));
+    const rows = [];
+    rows.push(`Symbol: ${data.symbol}`);
+    rows.push('');
+    rows.push('-- SEC EDGAR fundamentals --');
+    const fkeys = Object.keys(data.fundamentals || {});
+    if (!fkeys.length) rows.push('(no fundamentals available)');
+    for (const k of fkeys) {
+      const f = data.fundamentals[k];
+      rows.push(`  ${k}: value=${f.value === null ? 'n/a' : f.value} ${f.scale || f.unit || ''} (period ${f.period_end || 'n/a'})`);
+    }
+    rows.push('');
+    rows.push('-- Yahoo Finance ratios --');
+    for (const [k, v] of Object.entries(data.yahoo_ratios || {})) {
+      if (v === null || v === undefined || k === 'symbol' || k === 'source_url' || k === 'quote_timestamp') continue;
+      rows.push(`  ${k}: ${v}`);
+    }
+    setText(out, rows.join('\n'));
+  } catch (err) {
+    setText(out, 'error: ' + err.message);
+  }
+});
+
+async function renderIndicators(symbol, range, targetEl) {
+  setText(targetEl, 'loading...');
+  try {
+    const data = await apiGet(`/api/history/${encodeURIComponent(symbol)}?range=${range}&interval=1d`);
+    const stats = data.stats || {};
+    const keys = ['sma_20', 'sma_50', 'sma_200', 'rsi_14', 'macd', 'volatility_30d', 'max_drawdown', 'fifty_two_week_high', 'fifty_two_week_low', 'distance_from_52w_high', 'return_1d', 'return_1w', 'return_1m', 'return_3m', 'return_1y', 'volume_trend_30d', 'support_estimate', 'resistance_estimate'];
+    const lines = [];
+    for (const k of keys) {
+      const v = stats[k];
+      if (v === undefined || v === null) continue;
+      lines.push(`  ${k}: ${typeof v === 'number' ? v.toFixed(2) : v}`);
+    }
+    setText(targetEl, lines.length ? lines.join('\n') : 'No indicators computed (insufficient history).');
+  } catch (err) {
+    setText(targetEl, 'error: ' + err.message);
+  }
+}
+
+document.getElementById('technical-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  renderIndicators(fd.get('symbol'), fd.get('range'), document.getElementById('technical-content'));
+});
+
+document.getElementById('crypto-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  renderIndicators(fd.get('symbol'), fd.get('range'), document.getElementById('crypto-content'));
+});
+
+document.getElementById('news-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const symbols = e.target.symbols.value.trim();
+  const url = '/api/research/news?limit=30' + (symbols ? '&symbols=' + encodeURIComponent(symbols) : '');
+  const data = await apiGet(url);
+  const tbody = document.querySelector('#news-table tbody');
+  tbody.replaceChildren();
+  for (const item of data.items || []) {
+    const tr = document.createElement('tr');
+    cell(tr, fmtTimestamp(item.published_at));
+    cell(tr, item.source);
+    cell(tr, item.title);
+    cell(tr, item.symbols);
+    const linkTd = document.createElement('td');
+    if (item.url) {
+      const a = document.createElement('a');
+      a.href = item.url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      setText(a, 'open');
+      linkTd.appendChild(a);
+    } else {
+      setText(linkTd, '');
+    }
+    tr.appendChild(linkTd);
+    tbody.appendChild(tr);
+  }
+});
+
+async function refreshReports() {
+  const data = await apiGet('/api/research/reports?limit=10');
+  const tbody = document.querySelector('#reports-table tbody');
+  tbody.replaceChildren();
+  for (const r of data.reports || []) {
+    const tr = document.createElement('tr');
+    cell(tr, r.period);
+    cell(tr, `${r.period_start.slice(0, 10)}..${r.period_end.slice(0, 10)}`);
+    cell(tr, r.scoring_model_version);
+    cell(tr, r.delivered ? 'yes' : 'no');
+    cell(tr, fmtTimestamp(r.created_at));
+    tbody.appendChild(tr);
+  }
+  const body = document.getElementById('reports-body');
+  if (data.reports && data.reports.length) {
+    body.textContent = data.reports[0].body_markdown || '';
+  } else {
+    body.textContent = '';
+  }
+}

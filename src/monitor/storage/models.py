@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class Base(DeclarativeBase):
@@ -268,4 +268,138 @@ class NotificationOutbox(Base):
     fingerprint: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     locked_by: Mapped[Optional[str]] = mapped_column(String(64))
     locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Research tables (Phase 3)
+# ---------------------------------------------------------------------------
+
+
+class FundamentalSnapshot(Base):
+    """Per-symbol fundamental metrics captured at a point in time.
+
+    A single (symbol, period_end, period_type) tuple is unique; we keep
+    one row per metric so ``metric`` is part of the natural key.
+    """
+
+    __tablename__ = "fundamental_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "symbol",
+            "metric",
+            "period_end",
+            "period_type",
+            name="uq_fundamental_snapshot",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    metric: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    # ``metric_value`` is the raw number in the source's reporting unit.
+    metric_value: Mapped[Optional[float]] = mapped_column(Float)
+    # ``reporting_currency`` and ``scale`` (USD thousands, millions, ...)
+    # describe the unit. The dashboard surfaces these so consumers never
+    # have to guess.
+    reporting_currency: Mapped[str] = mapped_column(String(8), default="USD")
+    scale: Mapped[str] = mapped_column(String(16), default="")
+    period_type: Mapped[str] = mapped_column(String(8), nullable=False)  # FY | Q1-Q4
+    period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    fiscal_year: Mapped[Optional[int]] = mapped_column(Integer)
+    source_url: Mapped[str] = mapped_column(String(512))
+    source_name: Mapped[str] = mapped_column(String(64), default="")
+    filed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+class ResearchSnapshot(Base):
+    """Versioned research output for a single symbol + scoring model.
+
+    ``scoring_model_version`` captures the model identifier; we keep
+    history so future backtests can replay earlier model runs.
+    """
+
+    __tablename__ = "research_snapshots"
+    __table_args__ = (
+        UniqueConstraint("symbol", "model_id", "captured_at", name="uq_research_snapshot"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    asset_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    scoring_model_version: Mapped[str] = mapped_column(String(32), default="1")
+    overall_score: Mapped[float] = mapped_column(Float, nullable=False)
+    valuation_score: Mapped[float] = mapped_column(Float, nullable=False)
+    quality_score: Mapped[float] = mapped_column(Float, nullable=False)
+    growth_score: Mapped[float] = mapped_column(Float, nullable=False)
+    momentum_score: Mapped[float] = mapped_column(Float, nullable=False)
+    risk_score: Mapped[float] = mapped_column(Float, nullable=False)
+    data_completeness: Mapped[float] = mapped_column(Float, nullable=False)
+    rationale_json: Mapped[str] = mapped_column(Text, default="{}")
+    risks_json: Mapped[str] = mapped_column(Text, default="{}")
+    positives_json: Mapped[str] = mapped_column(Text, default="{}")
+    negatives_json: Mapped[str] = mapped_column(Text, default="{}")
+    is_complete: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+class NewsItem(Base):
+    """Source-attributed news article or filing mention."""
+
+    __tablename__ = "news_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Stable hash of (source, source_id) so the same article is never
+    # stored twice across runs.
+    fingerprint: Mapped[str] = mapped_column(
+        String(128), nullable=False, unique=True, index=True
+    )
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(128), default="")
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    url: Mapped[str] = mapped_column(String(512), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    # Asset tags: comma-separated symbols this article mentions. Kept
+    # as a string so the same row can match multiple tickers.
+    symbols: Mapped[str] = mapped_column(String(256), default="")
+    category: Mapped[str] = mapped_column(String(48), default="")
+    published_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "fingerprint": self.fingerprint,
+            "source": self.source,
+            "source_id": self.source_id,
+            "title": self.title,
+            "url": self.url,
+            "summary": self.summary,
+            "symbols": self.symbols,
+            "category": self.category,
+            "published_at": self.published_at.isoformat() if self.published_at else None,
+            "captured_at": self.captured_at.isoformat() if self.captured_at else None,
+        }
+
+
+class ResearchReport(Base):
+    """Daily / weekly summary intended for Telegram delivery."""
+
+    __tablename__ = "research_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    period: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    period_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    scoring_model_version: Mapped[str] = mapped_column(String(32), default="1")
+    body_markdown: Mapped[str] = mapped_column(Text, default="")
+    # JSON payload with the structured report (candidates, score
+    # deltas, alerts, news).
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    # ``delivered=True`` once the dispatcher has pushed at least one
+    # notification for this report (the outbox state is the
+    # authoritative record per-row).
+    delivered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)

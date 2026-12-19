@@ -46,10 +46,14 @@ from monitor.storage.models import (
     AlertEvent,
     AlertRule,
     Base,
+    FundamentalSnapshot,
+    NewsItem,
     NotificationOutbox,
     PortfolioPosition,
     PriceObservation,
     QuoteCache,
+    ResearchReport,
+    ResearchSnapshot,
     SchemaMeta,
     WatchlistItem,
     WorkerHeartbeat,
@@ -177,6 +181,8 @@ def migrate(db_path: Path) -> None:
       v4 -> v5  Add alerts.last_was_triggered so the engine can
                  detect a genuine triggered -> untriggered transition
                  without relying on rule.armed state.
+      v5 -> v6  Add Phase 3 research tables: fundamental_snapshots,
+                 research_snapshots, news_items, research_reports.
     """
     if not db_path.exists():
         raw = sqlite3.connect(str(db_path))
@@ -250,6 +256,10 @@ def migrate(db_path: Path) -> None:
         if version < 5:
             LOG.info("migration.v5 from=%s", version)
             _apply_v4_to_v5(raw, existing)
+        # -------- v5 -> v6 --------
+        if version < 6:
+            LOG.info("migration.v6 from=%s", version)
+            _apply_v5_to_v6(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -509,6 +519,108 @@ def _apply_v4_to_v5(raw, existing: set) -> None:
         )
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','5')"
+    )
+
+
+def _apply_v5_to_v6(raw, existing: set) -> None:
+    """Add Phase 3 research tables (idempotent CREATE TABLE IF NOT EXISTS)."""
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS fundamental_snapshots ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " symbol VARCHAR(32) NOT NULL,"
+        " metric VARCHAR(48) NOT NULL,"
+        " metric_value FLOAT,"
+        " reporting_currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
+        " scale VARCHAR(16) DEFAULT '' NOT NULL,"
+        " period_type VARCHAR(8) NOT NULL,"
+        " period_end DATETIME NOT NULL,"
+        " fiscal_year INTEGER,"
+        " source_url VARCHAR(512) DEFAULT '' NOT NULL,"
+        " source_name VARCHAR(64) DEFAULT '' NOT NULL,"
+        " filed_at DATETIME,"
+        " captured_at DATETIME NOT NULL"
+        ")"
+    )
+    raw.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_fundamental_snapshot "
+        "ON fundamental_snapshots (symbol, metric, period_end, period_type)"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_fundamental_symbol_metric "
+        "ON fundamental_snapshots (symbol, metric)"
+    )
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS research_snapshots ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " symbol VARCHAR(32) NOT NULL,"
+        " asset_kind VARCHAR(16) NOT NULL,"
+        " model_id VARCHAR(64) NOT NULL,"
+        " scoring_model_version VARCHAR(32) DEFAULT '1' NOT NULL,"
+        " overall_score FLOAT NOT NULL,"
+        " valuation_score FLOAT NOT NULL,"
+        " quality_score FLOAT NOT NULL,"
+        " growth_score FLOAT NOT NULL,"
+        " momentum_score FLOAT NOT NULL,"
+        " risk_score FLOAT NOT NULL,"
+        " data_completeness FLOAT NOT NULL,"
+        " rationale_json TEXT DEFAULT '{}' NOT NULL,"
+        " risks_json TEXT DEFAULT '{}' NOT NULL,"
+        " positives_json TEXT DEFAULT '{}' NOT NULL,"
+        " negatives_json TEXT DEFAULT '{}' NOT NULL,"
+        " is_complete BOOLEAN DEFAULT 1 NOT NULL,"
+        " captured_at DATETIME NOT NULL"
+        ")"
+    )
+    raw.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_research_snapshot "
+        "ON research_snapshots (symbol, model_id, captured_at)"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_research_score_desc "
+        "ON research_snapshots (overall_score DESC)"
+    )
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS news_items ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " fingerprint VARCHAR(128) NOT NULL,"
+        " source VARCHAR(32) NOT NULL,"
+        " source_id VARCHAR(128) DEFAULT '' NOT NULL,"
+        " title VARCHAR(512) NOT NULL,"
+        " url VARCHAR(512) NOT NULL,"
+        " summary TEXT DEFAULT '' NOT NULL,"
+        " symbols VARCHAR(256) DEFAULT '' NOT NULL,"
+        " category VARCHAR(48) DEFAULT '' NOT NULL,"
+        " published_at DATETIME NOT NULL,"
+        " captured_at DATETIME NOT NULL"
+        ")"
+    )
+    raw.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_news_fingerprint "
+        "ON news_items (fingerprint)"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_news_published_desc "
+        "ON news_items (published_at DESC)"
+    )
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS research_reports ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " period VARCHAR(16) NOT NULL,"
+        " period_start DATETIME NOT NULL,"
+        " period_end DATETIME NOT NULL,"
+        " scoring_model_version VARCHAR(32) DEFAULT '1' NOT NULL,"
+        " body_markdown TEXT DEFAULT '' NOT NULL,"
+        " payload_json TEXT DEFAULT '{}' NOT NULL,"
+        " delivered BOOLEAN DEFAULT 0 NOT NULL,"
+        " created_at DATETIME NOT NULL"
+        ")"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_report_period "
+        "ON research_reports (period, period_end)"
+    )
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','6')"
     )
 
 
@@ -1242,6 +1354,294 @@ def outbox_stats() -> dict:
             key = status if status in stats else "other"
             stats[key] = stats.get(key, 0) + int(count)
         return stats
+
+
+# ---------------------------------------------------------------------------
+# Fundamentals
+# ---------------------------------------------------------------------------
+
+
+def upsert_fundamental(
+    *,
+    symbol: str,
+    metric: str,
+    metric_value: Optional[float],
+    period_type: str,
+    period_end: datetime,
+    fiscal_year: Optional[int] = None,
+    reporting_currency: str = "USD",
+    scale: str = "",
+    source_url: str = "",
+    source_name: str = "",
+    filed_at: Optional[datetime] = None,
+) -> "FundamentalSnapshot":
+    sym = symbol.upper()
+    with session_scope() as s:
+        existing = s.execute(
+            select(FundamentalSnapshot).where(
+                FundamentalSnapshot.symbol == sym,
+                FundamentalSnapshot.metric == metric,
+                FundamentalSnapshot.period_end == period_end,
+                FundamentalSnapshot.period_type == period_type,
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing.metric_value = metric_value
+            existing.reporting_currency = reporting_currency
+            existing.scale = scale
+            existing.source_url = source_url[:512]
+            existing.source_name = source_name[:64]
+            existing.filed_at = filed_at
+            existing.fiscal_year = fiscal_year
+            s.flush()
+            s.refresh(existing)
+            return existing
+        snap = FundamentalSnapshot(
+            symbol=sym,
+            metric=metric,
+            metric_value=metric_value,
+            period_type=period_type,
+            period_end=period_end,
+            fiscal_year=fiscal_year,
+            reporting_currency=reporting_currency,
+            scale=scale,
+            source_url=source_url[:512],
+            source_name=source_name[:64],
+            filed_at=filed_at,
+        )
+        s.add(snap)
+        s.flush()
+        s.refresh(snap)
+        return snap
+
+
+def latest_fundamentals(
+    symbol: str, *, metrics: Optional[Sequence[str]] = None
+) -> dict:
+    """Return the most-recent value of each requested metric for ``symbol``."""
+    from sqlalchemy import func
+
+    sym = symbol.upper()
+    with session_scope() as s:
+        stmt = select(
+            FundamentalSnapshot.metric,
+            func.max(FundamentalSnapshot.period_end),
+        ).where(FundamentalSnapshot.symbol == sym)
+        if metrics:
+            stmt = stmt.where(FundamentalSnapshot.metric.in_(list(metrics)))
+        stmt = stmt.group_by(FundamentalSnapshot.metric)
+        latest_per_metric = {row[0]: row[1] for row in s.execute(stmt).all()}
+        if not latest_per_metric:
+            return {}
+        rows = (
+            s.execute(
+                select(FundamentalSnapshot).where(
+                    FundamentalSnapshot.symbol == sym,
+                    FundamentalSnapshot.period_end.in_(latest_per_metric.values()),
+                    FundamentalSnapshot.metric.in_(latest_per_metric.keys()),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {
+            r.metric: {
+                "value": r.metric_value,
+                "reporting_currency": r.reporting_currency,
+                "scale": r.scale,
+                "period_type": r.period_type,
+                "period_end": r.period_end.isoformat() if r.period_end else None,
+                "fiscal_year": r.fiscal_year,
+                "source_url": r.source_url,
+                "source_name": r.source_name,
+                "filed_at": r.filed_at.isoformat() if r.filed_at else None,
+                "captured_at": r.captured_at.isoformat() if r.captured_at else None,
+            }
+            for r in rows
+        }
+
+
+# ---------------------------------------------------------------------------
+# Research snapshots
+# ---------------------------------------------------------------------------
+
+
+def record_research_snapshot(
+    *,
+    symbol: str,
+    asset_kind: str,
+    model_id: str,
+    scoring_model_version: str,
+    overall_score: float,
+    valuation_score: float,
+    quality_score: float,
+    growth_score: float,
+    momentum_score: float,
+    risk_score: float,
+    data_completeness: float,
+    rationale: dict,
+    risks: dict,
+    positives: dict,
+    negatives: dict,
+    is_complete: bool = True,
+) -> "ResearchSnapshot":
+    import json
+
+    sym = symbol.upper()
+    with session_scope() as s:
+        snap = ResearchSnapshot(
+            symbol=sym,
+            asset_kind=asset_kind,
+            model_id=model_id,
+            scoring_model_version=scoring_model_version,
+            overall_score=overall_score,
+            valuation_score=valuation_score,
+            quality_score=quality_score,
+            growth_score=growth_score,
+            momentum_score=momentum_score,
+            risk_score=risk_score,
+            data_completeness=data_completeness,
+            rationale_json=json.dumps(rationale, default=str),
+            risks_json=json.dumps(risks, default=str),
+            positives_json=json.dumps(positives, default=str),
+            negatives_json=json.dumps(negatives, default=str),
+            is_complete=is_complete,
+        )
+        s.add(snap)
+        s.flush()
+        s.refresh(snap)
+        return snap
+
+
+def latest_research_snapshot(symbol: str, *, model_id: str) -> Optional["ResearchSnapshot"]:
+    sym = symbol.upper()
+    with session_scope() as s:
+        return s.execute(
+            select(ResearchSnapshot)
+            .where(
+                ResearchSnapshot.symbol == sym,
+                ResearchSnapshot.model_id == model_id,
+            )
+            .order_by(ResearchSnapshot.captured_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+
+
+def top_research_snapshots(
+    *, model_id: str, asset_kind: Optional[str] = None, limit: int = 25
+) -> List["ResearchSnapshot"]:
+    with session_scope() as s:
+        stmt = (
+            select(ResearchSnapshot)
+            .where(ResearchSnapshot.model_id == model_id)
+            .order_by(ResearchSnapshot.overall_score.desc())
+            .limit(limit)
+        )
+        if asset_kind:
+            stmt = stmt.where(ResearchSnapshot.asset_kind == asset_kind)
+        return list(s.execute(stmt).scalars())
+
+
+# ---------------------------------------------------------------------------
+# News
+# ---------------------------------------------------------------------------
+
+
+def upsert_news_item(
+    *,
+    source: str,
+    source_id: str,
+    title: str,
+    url: str,
+    summary: str = "",
+    symbols: Sequence[str] = (),
+    category: str = "",
+    published_at: datetime,
+) -> Optional["NewsItem"]:
+    import hashlib
+
+    fingerprint = hashlib.sha256(f"{source}|{source_id}".encode("utf-8")).hexdigest()[:64]
+    with session_scope() as s:
+        existing = s.execute(
+            select(NewsItem).where(NewsItem.fingerprint == fingerprint)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing
+        item = NewsItem(
+            fingerprint=fingerprint,
+            source=source[:32],
+            source_id=source_id[:128],
+            title=title[:512],
+            url=url[:512],
+            summary=summary,
+            symbols=",".join(s.upper() for s in symbols)[:256],
+            category=category[:48],
+            published_at=published_at,
+        )
+        s.add(item)
+        s.flush()
+        s.refresh(item)
+        return item
+
+
+def recent_news(
+    *, symbols: Optional[Sequence[str]] = None, limit: int = 25
+) -> List["NewsItem"]:
+    with session_scope() as s:
+        stmt = select(NewsItem).order_by(NewsItem.published_at.desc()).limit(limit)
+        rows = list(s.execute(stmt).scalars())
+        if not symbols:
+            return rows
+        wanted = {s.upper() for s in symbols}
+        return [r for r in rows if any(sym in (r.symbols or "").split(",") for sym in wanted)]
+
+
+# ---------------------------------------------------------------------------
+# Research reports
+# ---------------------------------------------------------------------------
+
+
+def record_research_report(
+    *,
+    period: str,
+    period_start: datetime,
+    period_end: datetime,
+    scoring_model_version: str,
+    body_markdown: str,
+    payload: dict,
+) -> "ResearchReport":
+    import json
+
+    with session_scope() as s:
+        report = ResearchReport(
+            period=period[:16],
+            period_start=period_start,
+            period_end=period_end,
+            scoring_model_version=scoring_model_version,
+            body_markdown=body_markdown,
+            payload_json=json.dumps(payload, default=str),
+        )
+        s.add(report)
+        s.flush()
+        s.refresh(report)
+        return report
+
+
+def mark_report_delivered(report_id: int) -> None:
+    with session_scope() as s:
+        r = s.get(ResearchReport, report_id)
+        if r is not None:
+            r.delivered = True
+
+
+def latest_reports(limit: int = 10) -> List["ResearchReport"]:
+    with session_scope() as s:
+        stmt = (
+            select(ResearchReport)
+            .order_by(ResearchReport.period_end.desc())
+            .limit(limit)
+        )
+        return list(s.execute(stmt).scalars())
 
 
 # ---------------------------------------------------------------------------

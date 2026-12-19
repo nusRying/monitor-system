@@ -14,10 +14,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Dict
+from typing import TYPE_CHECKING
 
 from monitor.core.logging import get_logger
-from monitor.providers.base import RateLimitedError
+
+if TYPE_CHECKING:
+    from monitor.providers.base import RateLimitedError
 
 LOG = get_logger(__name__)
 
@@ -57,6 +59,8 @@ class RateLimiter:
             now = time.monotonic()
             if state.cooldown_until > now:
                 wait = state.cooldown_until - now
+                from monitor.providers.base import RateLimitedError
+
                 raise RateLimitedError(
                     f"rate-limited provider='{key}' (retry in {wait:.1f}s)",
                     retry_after=wait,

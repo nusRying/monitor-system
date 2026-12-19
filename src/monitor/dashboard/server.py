@@ -674,6 +674,147 @@ def _register_routes(app: FastAPI) -> None:
             "crypto_tickers": [{"symbol": s, "coingecko_id": v} for s, v in known_tickers()],
         }
 
+    # ------------------------------------------------------------------
+    # Phase 3 - research endpoints
+    # ------------------------------------------------------------------
+    @app.get("/api/research/opportunities")
+    def opportunities(
+        asset_kind: str = "stock",
+        min_score: float = 0.0,
+        min_completeness: float = 0.0,
+        limit: int = 25,
+        _: None = Depends(_require_auth),
+    ):
+        """Top-scoring research candidates (model-version aware)."""
+        from monitor.research import (
+            DEFAULT_CRYPTO_UNIVERSE,
+            DEFAULT_EQUITY_UNIVERSE,
+            DEFAULT_ETF_UNIVERSE,
+            top_opportunities,
+        )
+        if asset_kind not in {"stock", "etf", "crypto"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown asset_kind '{asset_kind}'",
+            )
+        model_id = _model_id_for(asset_kind)
+        snaps = top_opportunities(
+            asset_kind=asset_kind, model_id=model_id, limit=limit
+        )
+        out = []
+        for s in snaps:
+            if s.overall_score < min_score:
+                continue
+            if s.data_completeness < min_completeness:
+                continue
+            out.append(s.to_dict())
+        return out
+
+    @app.get("/api/research/snapshot/{symbol}")
+    def snapshot(symbol: str, _: None = Depends(_require_auth)):
+        """Return the latest research snapshot for ``symbol`` across all
+        asset kinds and model versions."""
+        from monitor.research import top_opportunities
+
+        out = []
+        for kind in ("stock", "etf", "crypto"):
+            snaps = top_opportunities(
+                asset_kind=kind, model_id=_model_id_for(kind), limit=1
+            )
+            for s in snaps:
+                if s.symbol.upper() == symbol.upper():
+                    out.append(s.to_dict())
+        return {"snapshots": out}
+
+    @app.get("/api/research/fundamentals/{symbol}")
+    def fundamentals(symbol: str, _: None = Depends(_require_auth)):
+        """Return the latest fundamentals for ``symbol``.
+
+        Returns whatever the SEC EDGAR / Yahoo providers could fetch;
+        missing metrics are surfaced with ``None`` rather than zero so
+        the dashboard can flag ``is_complete=False`` honestly.
+        """
+        from monitor.research import (
+            fetch_metrics_for_ticker,
+            fetch_ratio_snapshot,
+        )
+        sym = symbol.upper().replace("COIN:", "")
+        try:
+            fundamentals_map = fetch_metrics_for_ticker(
+                sym, sec_provider=None
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("dashboard.fundamentals.sec_failed symbol=%s err=%s", symbol, exc)
+            fundamentals_map = {}
+        try:
+            snapshot = fetch_ratio_snapshot(sym)
+            ratio_dict = snapshot.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("dashboard.fundamentals.yahoo_failed symbol=%s err=%s", symbol, exc)
+            ratio_dict = {}
+        return {
+            "symbol": sym,
+            "fundamentals": {k: v.to_dict() for k, v in fundamentals_map.items()},
+            "yahoo_ratios": ratio_dict,
+        }
+
+    @app.get("/api/research/news")
+    def news(symbols: str = "", limit: int = 25, _: None = Depends(_require_auth)):
+        from monitor.research import recent_news
+
+        wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        return {
+            "items": [n.to_dict() for n in recent_news(symbols=wanted or None, limit=limit)]
+        }
+
+    @app.post("/api/research/scan")
+    def trigger_scan(_: None = Depends(_require_auth)):
+        """Run a full scan synchronously (Phase 3: small universe).
+
+        The scanner pulls fundamentals, computes technicals and
+        persists a versioned snapshot per symbol. It is safe to call
+        repeatedly; duplicate snapshots are recorded with new
+        ``captured_at`` timestamps.
+        """
+        from monitor.research import (
+            DEFAULT_CRYPTO_UNIVERSE,
+            DEFAULT_EQUITY_UNIVERSE,
+            DEFAULT_ETF_UNIVERSE,
+            scan_universe,
+        )
+
+        results: dict = {}
+        for kind, universe in (
+            ("stock", DEFAULT_EQUITY_UNIVERSE),
+            ("etf", DEFAULT_ETF_UNIVERSE),
+            ("crypto", DEFAULT_CRYPTO_UNIVERSE),
+        ):
+            results[kind] = scan_universe(universe, asset_kind=kind).to_dict()
+        return results
+
+    @app.get("/api/research/reports")
+    def reports(limit: int = 10, _: None = Depends(_require_auth)):
+        from monitor.research import latest_reports
+
+        return {
+            "reports": [
+                {
+                    "id": r.id,
+                    "period": r.period,
+                    "period_start": r.period_start.isoformat(),
+                    "period_end": r.period_end.isoformat(),
+                    "scoring_model_version": r.scoring_model_version,
+                    "body_markdown": r.body_markdown,
+                    "payload": __import__("json").loads(r.payload_json)
+                    if r.payload_json
+                    else {},
+                    "delivered": r.delivered,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in latest_reports(limit=limit)
+            ]
+        }
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -831,6 +972,61 @@ def _notification_to_dict(r) -> dict:
         "last_error": _safe_error_detail(r.last_error or ""),
         "created_at": r.created_at.isoformat() if r.created_at else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: research / opportunity endpoints
+# ---------------------------------------------------------------------------
+
+
+class _ResearchProviderBundle:
+    """Lazily build the provider bundle so tests can monkey-patch the
+    Yahoo / SEC fetchers without touching the import graph at module
+    load time."""
+
+    def __init__(self):
+        self._yahoo = fetch_ratio_snapshot
+        self._sec_fetch = fetch_concept
+
+    def yahoo(self):
+        return self._yahoo
+
+    def sec(self):
+        return self._sec_fetch
+
+
+def _build_indicators(symbol: str, *, db_session=None) -> Optional[dict]:
+    """Return the latest computed indicators for ``symbol`` if any cached
+    history exists. The dashboard does not compute indicators on
+    demand; callers should precompute via the scanner.
+    """
+    # Look up the latest snapshot in the research_snapshots table for
+    # the symbol - the scanner stores both indicators and scores in
+    # the snapshot's rationale/positives/negatives for now. The next
+    # Phase will add a dedicated indicators_history table.
+    from monitor.research import top_opportunities
+
+    for kind in ("stock", "etf", "crypto"):
+        snaps = db.top_research_snapshots(model_id=_model_id_for(kind), limit=50)
+        for s in snaps:
+            if s.symbol == symbol:
+                # Surface last-known-good metrics from the rationale.
+                return {"captured_at": s.captured_at.isoformat()}
+    return None
+
+
+def _model_id_for(asset_kind: str) -> str:
+    from monitor.research.models.scoring import (
+        CRYPTO_MODEL_VERSION,
+        EQUITY_MODEL_VERSION,
+        ETF_MODEL_VERSION,
+    )
+
+    return {
+        "stock": EQUITY_MODEL_VERSION,
+        "etf": ETF_MODEL_VERSION,
+        "crypto": CRYPTO_MODEL_VERSION,
+    }.get(asset_kind, EQUITY_MODEL_VERSION)
 
 
 app = create_app()

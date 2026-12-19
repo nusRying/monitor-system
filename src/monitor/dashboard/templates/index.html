@@ -22,7 +22,13 @@
     <button data-tab="quotes">Live Quotes</button>
     <button data-tab="alerts">Alerts</button>
     <button data-tab="portfolio">Portfolio</button>
+    <button data-tab="opportunities">Opportunities</button>
+    <button data-tab="fundamentals">Fundamentals</button>
+    <button data-tab="technical">Technical</button>
+    <button data-tab="crypto">Crypto</button>
+    <button data-tab="news">News</button>
     <button data-tab="history">Chart</button>
+    <button data-tab="reports">Reports</button>
     <button data-tab="status">Status</button>
     <button data-tab="notifications">Outbox</button>
   </nav>
@@ -142,6 +148,112 @@
         <thead><tr><th>When</th><th>Symbol</th><th>Title</th><th>Status</th><th>Attempts</th><th>Next attempt</th><th>Error</th></tr></thead>
         <tbody></tbody>
       </table>
+    </section>
+
+    <section id="tab-opportunities" class="panel">
+      <h2>Investment Opportunities</h2>
+      <p class="muted">
+        Transparent 0-100 scoring on configurable universes.
+        Equity, ETF and crypto models are independent - we do not
+        compare their scores across asset classes. Insufficient data
+        reduces <em>data completeness</em> rather than faking a high score.
+      </p>
+      <form id="op-filter" autocomplete="off">
+        <select name="asset_kind">
+          <option value="stock">stocks</option>
+          <option value="etf">ETFs</option>
+          <option value="crypto">crypto</option>
+        </select>
+        <input name="min_score" type="number" step="any" placeholder="min overall score" value="0" />
+        <input name="min_completeness" type="number" step="any" placeholder="min completeness" value="0" />
+        <button type="submit">Refresh</button>
+        <button id="op-scan" type="button">Run scan</button>
+      </form>
+      <pre id="op-scan-result" class="muted"></pre>
+      <table id="op-table">
+        <thead><tr>
+          <th>Class</th><th>Symbol</th><th>Overall</th><th>Valuation</th><th>Quality</th><th>Growth</th><th>Momentum</th><th>Risk</th><th>Data %</th><th>Complete</th><th>Notes</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-fundamentals" class="panel">
+      <h2>Stock Fundamentals</h2>
+      <p class="muted">
+        Source-attributed metrics from SEC EDGAR (XBRL) and Yahoo
+        Finance. Missing metrics are surfaced as <code>null</code> -
+        we never fabricate ratios.
+      </p>
+      <form id="fundamentals-form" autocomplete="off">
+        <input name="symbol" placeholder="AAPL" required />
+        <button type="submit">Load</button>
+      </form>
+      <div id="fundamentals-content"></div>
+    </section>
+
+    <section id="tab-technical" class="panel">
+      <h2>Technical Analysis</h2>
+      <p class="muted">
+        Deterministic SMA / EMA / RSI / MACD / returns / volatility /
+        max drawdown / 52-week range / support &amp; resistance (60-bar
+        local extrema). Insufficient history leaves the field blank.
+      </p>
+      <form id="technical-form" autocomplete="off">
+        <input name="symbol" placeholder="AAPL" required />
+        <select name="range">
+          <option value="3mo">3 months</option>
+          <option value="6mo">6 months</option>
+          <option value="1y" selected>1 year</option>
+          <option value="2y">2 years</option>
+        </select>
+        <button type="submit">Load</button>
+      </form>
+      <div id="technical-content"></div>
+    </section>
+
+    <section id="tab-crypto" class="panel">
+      <h2>Cryptocurrency Analysis</h2>
+      <p class="muted">
+        CoinGecko market cap rank + CoinGecko spot + Yahoo chart history
+        (sampled, not candle data). Support and resistance use local
+        extrema; volume is shown only when the upstream provides it.
+      </p>
+      <form id="crypto-form" autocomplete="off">
+        <input name="symbol" placeholder="COIN:bitcoin" required />
+        <select name="range">
+          <option value="1mo">1 month</option>
+          <option value="3mo">3 months</option>
+          <option value="1y" selected>1 year</option>
+        </select>
+        <button type="submit">Load</button>
+      </form>
+      <div id="crypto-content"></div>
+    </section>
+
+    <section id="tab-news" class="panel">
+      <h2>News &amp; Earnings</h2>
+      <form id="news-form" autocomplete="off">
+        <input name="symbols" placeholder="AAPL,MSFT,NVDA" />
+        <button type="submit">Load</button>
+      </form>
+      <table id="news-table">
+        <thead><tr><th>When</th><th>Source</th><th>Title</th><th>Symbols</th><th>Link</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-reports" class="panel">
+      <h2>Research Reports</h2>
+      <p class="muted">
+        Daily / weekly research summaries. Generated locally;
+        Telegram delivery is opt-in.
+      </p>
+      <table id="reports-table">
+        <thead><tr><th>Period</th><th>Range</th><th>Version</th><th>Delivered</th><th>Created</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <pre id="reports-body" class="muted"></pre>
     </section>
   </main>
 
