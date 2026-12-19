@@ -136,9 +136,10 @@ class CoinGeckoProvider(MarketDataProvider):
     ) -> pd.DataFrame:
         coin_id = self.parse_symbol(symbol)
 
-        # Prefer the real OHLC endpoint for daily/weekly candles; fall back to
-        # market_chart for sub-daily data which CoinGecko only delivers via
-        # the legacy endpoint.
+        # The CoinGecko ``/ohlc`` endpoint returns real daily OHLC candles
+        # for ranges <= 1 year, but does NOT include volume. We surface the
+        # missing volume as ``None`` (not zero) so downstream code can tell
+        # "no data" from "volume was zero".
         if interval == "1d":
             days = _range_to_days(range_)
             url = f"{_BASE}/coins/{coin_id}/ohlc"
@@ -148,17 +149,24 @@ class CoinGeckoProvider(MarketDataProvider):
                 if resp.status_code == 200:
                     payload = resp.json()
                     if payload:
-                        rows = pd.DataFrame(payload, columns=["timestamp_ms", "open", "high", "low", "close"])
-                        rows["timestamp"] = pd.to_datetime(rows["timestamp_ms"], unit="ms", utc=True).dt.tz_convert(None)
-                        rows["volume"] = 0.0
+                        rows = pd.DataFrame(
+                            payload, columns=["timestamp_ms", "open", "high", "low", "close"]
+                        )
+                        rows["timestamp"] = pd.to_datetime(
+                            rows["timestamp_ms"], unit="ms", utc=True
+                        ).dt.tz_convert(None)
+                        rows["volume"] = float("nan")  # CoinGecko OHLC omits volume
                         rows = rows.set_index("timestamp")
                         return rows[["open", "high", "low", "close", "volume"]].astype(float)
             except RateLimitedError:
                 raise
             except ProviderError:
-                # Fall through to market_chart below.
                 pass
 
+        # ``/market_chart`` returns raw price *samples*, not candles. We
+        # do NOT fabricate open / high / low columns; we surface the
+        # available ``price`` as ``close`` only and leave OHLC as NaN so
+        # downstream consumers can detect the lack of true candles.
         url = f"{_BASE}/coins/{coin_id}/market_chart"
         params = {"vs_currency": "usd", "days": _range_to_days(range_)}
         try:
@@ -170,22 +178,30 @@ class CoinGeckoProvider(MarketDataProvider):
         prices = data.get("prices") or []
         volumes = data.get("total_volumes") or []
         if not prices:
-            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"]).set_index(
-                pd.DatetimeIndex([], name="timestamp")
-            )
+            return pd.DataFrame(
+                {"open": [], "high": [], "low": [], "close": [], "volume": []},
+                index=pd.DatetimeIndex([], name="timestamp"),
+            ).astype(float)
 
         df = pd.DataFrame(prices, columns=["timestamp_ms", "price"])
         df["timestamp"] = pd.to_datetime(df["timestamp_ms"], unit="ms", utc=True).dt.tz_convert(None)
         df = df.set_index("timestamp")
         df = df.rename(columns={"price": "close"})
-        df["open"] = df["close"]
-        df["high"] = df["close"]
-        df["low"] = df["close"]
-        df["volume"] = (
-            pd.Series({pd.to_datetime(v[0], unit="ms", utc=True).tz_convert(None): v[1] for v in volumes})
+        # Mark OHLC as NaN: ``/market_chart`` is sampled, not candle data.
+        df["open"] = float("nan")
+        df["high"] = float("nan")
+        df["low"] = float("nan")
+        vol_series = (
+            pd.Series(
+                {
+                    pd.to_datetime(v[0], unit="ms", utc=True).tz_convert(None): v[1]
+                    for v in volumes
+                }
+            )
             .reindex(df.index)
             .astype(float)
         )
+        df["volume"] = vol_series
         return df[["open", "high", "low", "close", "volume"]].astype(float)
 
     # ------------------------------------------------------------------

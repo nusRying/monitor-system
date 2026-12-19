@@ -153,18 +153,35 @@ def _safe_metadata(value: Any) -> bool:
 
 
 def history_to_records(df: pd.DataFrame) -> List[dict]:
+    """Convert a provider history DataFrame to JSON-safe records.
+
+    NaN values are preserved as JSON ``null`` (not 0.0) so the consumer
+    can distinguish "the value was zero" from "the value is unknown".
+    """
     if df.empty:
         return []
     out: List[dict] = []
     for ts, row in df.iterrows():
+        def _safe(v):
+            try:
+                if v is None:
+                    return None
+                f = float(v)
+                from math import isfinite, isnan
+                if isnan(f) or not isfinite(f):
+                    return None
+                return f
+            except (TypeError, ValueError):
+                return None
+
         out.append(
             {
                 "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
-                "open": float(row.get("open", row.get("Open", 0.0))),
-                "high": float(row.get("high", row.get("High", 0.0))),
-                "low": float(row.get("low", row.get("Low", 0.0))),
-                "close": float(row.get("close", row.get("Close", 0.0))),
-                "volume": float(row.get("volume", row.get("Volume", 0.0) or 0.0)),
+                "open": _safe(row.get("open", row.get("Open"))),
+                "high": _safe(row.get("high", row.get("High"))),
+                "low": _safe(row.get("low", row.get("Low"))),
+                "close": _safe(row.get("close", row.get("Close"))),
+                "volume": _safe(row.get("volume", row.get("Volume"))),
             }
         )
     return out

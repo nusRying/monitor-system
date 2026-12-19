@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 
 class Base(DeclarativeBase):
@@ -160,6 +160,14 @@ class AlertRule(Base):
     last_fired_value: Mapped[Optional[float]] = mapped_column(Float)
     armed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     cross_state: Mapped[str] = mapped_column(String(16), default="reset", nullable=False)
+    # Timestamp of the last reset transition (signal for the alert
+    # engine that a genuine "back to unsatisfied" has been observed
+    # since the rule was created). NULL until the first reset happens.
+    last_reset_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    # Was the most-recent evaluation's condition triggered? Combined
+    # with ``cross_state`` this lets the engine detect a true
+    # triggered -> untriggered transition for the reset signal.
+    last_was_triggered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, onupdate=_utcnow, nullable=False

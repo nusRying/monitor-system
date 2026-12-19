@@ -265,22 +265,48 @@ class MonitorWorker:
         finally:
             self.stop()
 
-    def stop(self, timeout: float = 10.0) -> bool:
+    def stop(self, timeout: float = 10.0, *, hard_timeout: float = 30.0) -> bool:
         """Stop the polling + dispatcher threads and release locks.
 
-        The locks are only released *after* the threads have actually
-        joined so a fast restart cannot race the previous run.
+        ``timeout`` is the per-thread join timeout (default 10s). The
+        worker polls each thread up to ``hard_timeout`` total so a
+        thread stuck in a syscall does not leak the SQLite lock or the
+        OS file lock; we **never** release the locks until both threads
+        have actually joined or ``hard_timeout`` has elapsed.
+
+        Returns ``True`` when every thread joined cleanly within
+        ``hard_timeout``, ``False`` otherwise (the caller may then log
+        a warning and treat the worker as still alive for the next
+        restart).
         """
         self._stop.set()
         self._dispatcher_stop.set()
+        deadline = time.monotonic() + hard_timeout
+        all_joined = True
         for thread in (self._worker_thread, self._dispatcher_thread):
             if thread is None:
                 continue
-            thread.join(timeout=timeout)
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=min(timeout, remaining) if remaining > 0 else timeout)
             if thread.is_alive():
-                LOG.warning("worker.stop.timeout thread=%s", thread.name)
-        # Release process + advisory locks only after every thread has
-        # stopped - no premature lock release.
+                # One more short poll in case the thread was just
+                # about to exit.
+                thread.join(timeout=1.0)
+            if thread.is_alive():
+                LOG.warning(
+                    "worker.stop.thread_alive thread=%s after=%.1fs",
+                    thread.name,
+                    hard_timeout,
+                )
+                all_joined = False
+        if not all_joined:
+            # Do NOT release the locks: another worker must NOT be able
+            # to claim the watchlist while a previous worker thread is
+            # still polling.
+            LOG.error(
+                "worker.stop.held_locks thread=alive refusing to release",
+            )
+            return False
         if self._process_lock is not None:
             self._process_lock.release()
         self._sqlite_lock.release()
@@ -546,16 +572,32 @@ class MonitorWorker:
         for row in rows:
             if self._dispatcher_stop.is_set():
                 break
+            # Each outbox row carries a single designated destination_id.
+            # We call notify_one(...) so a failure on one destination
+            # cannot affect the delivery state of any other row.
             try:
-                results = self.dispatcher.notify(row.title, row.body)
-                ok = bool(results) and all(r.success for r in results)
-                if ok:
+                result = self.dispatcher.notify_one(
+                    row.destination_id, row.title, row.body
+                )
+                if result is None:
+                    # Unknown destination id - mark this row as failed
+                    # permanently; do NOT retry (a configuration error
+                    # would otherwise loop forever).
+                    db.mark_notification_failed(
+                        row.id,
+                        self.worker_id,
+                        f"unknown destination_id={row.destination_id}",
+                        next_attempt_at=None,
+                    )
+                    continue
+                if result.success:
                     db.mark_notification_delivered(row.id, self.worker_id)
                 else:
-                    err = ", ".join(
-                        f"{r.target}:{r.error or 'failed'}" for r in results
-                    ) or "no targets"
-                    self._schedule_retry(row.id, row.attempts, err)
+                    self._schedule_retry(
+                        row.id,
+                        row.attempts,
+                        result.error or "delivery failed",
+                    )
             except Exception as exc:  # noqa: BLE001
                 self._schedule_retry(row.id, row.attempts, str(exc))
 

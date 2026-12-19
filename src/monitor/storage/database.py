@@ -172,16 +172,16 @@ def migrate(db_path: Path) -> None:
                  alert_events.
       v2 -> v3  Add price_observations; widen quote_cache.price to
                  nullable (so unavailable can return NULL).
-
-    For brand-new databases we still write the ``schema_version`` row
-    so downstream code can rely on it.
+      v3 -> v4  Add alerts.last_reset_at for the alert engine's
+                 notify_on_create=False reset-detection.
+      v4 -> v5  Add alerts.last_was_triggered so the engine can
+                 detect a genuine triggered -> untriggered transition
+                 without relying on rule.armed state.
     """
     if not db_path.exists():
-        # Brand new file: nothing to migrate. ``create_all`` will create
-        # the latest schema; we still need the schema_version row, so
-        # write it explicitly here.
         raw = sqlite3.connect(str(db_path))
         try:
+            raw.autocommit = True
             raw.execute(
                 "CREATE TABLE IF NOT EXISTS schema_meta ("
                 " key VARCHAR(32) PRIMARY KEY,"
@@ -192,18 +192,14 @@ def migrate(db_path: Path) -> None:
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', :v)",
                 {"v": str(SCHEMA_VERSION)},
             )
-            raw.commit()
         finally:
             raw.close()
         return
 
-    # Open a separate connection that we control for the inspection +
-    # backup. Using SQLAlchemy for this would force-create the latest
-    # schema, which is exactly what we want to avoid here.
     raw = sqlite3.connect(str(db_path))
     try:
+        raw.autocommit = True
         existing = _list_tables(raw)
-        # Find current schema version (any row whose value parses).
         version = 0
         if "schema_meta" in existing:
             row = raw.execute(
@@ -221,222 +217,299 @@ def migrate(db_path: Path) -> None:
 
         backup = _backup_path(db_path)
         shutil.copy2(db_path, backup)
-        LOG.info("migration.backup created=%s size=%s", backup, backup.stat().st_size)
+        LOG.info(
+            "migration.backup created=%s size=%s",
+            backup,
+            backup.stat().st_size,
+        )
 
-        with raw:  # autocommit-style transactional behaviour in sqlite3
-            # v1 -> v2 : ensure schema_meta exists, then add new tables
-            # AND new columns to existing Phase 1 tables.
-            if version < 2:
-                LOG.info("migration.v2 from=%s", version)
-                if "schema_meta" not in existing:
-                    raw.execute(
-                        "CREATE TABLE schema_meta ("
-                        " key VARCHAR(32) PRIMARY KEY,"
-                        " value VARCHAR(64) NOT NULL"
-                        ")"
-                    )
+        # -------- v1 -> v2 --------
+        if version < 2:
+            LOG.info("migration.v2 from=%s", version)
+            if "schema_meta" not in existing:
                 raw.execute(
-                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','2')"
-                )
-
-                # Widen watchlist with the columns Phase 2A added.
-                wl_cols = (
-                    _list_columns(raw, "watchlist") if "watchlist" in existing else []
-                )
-                if "watchlist" in existing:
-                    if "preferred_provider" not in wl_cols:
-                        raw.execute("ALTER TABLE watchlist ADD COLUMN preferred_provider VARCHAR(32)")
-                    if "quote_currency" not in wl_cols:
-                        raw.execute(
-                            "ALTER TABLE watchlist ADD COLUMN quote_currency VARCHAR(8) DEFAULT 'USD' NOT NULL"
-                        )
-                        raw.execute("UPDATE watchlist SET quote_currency='USD' WHERE quote_currency IS NULL")
-                    if "next_poll_at" not in wl_cols:
-                        raw.execute("ALTER TABLE watchlist ADD COLUMN next_poll_at DATETIME")
-                    if "last_poll_at" not in wl_cols:
-                        raw.execute("ALTER TABLE watchlist ADD COLUMN last_poll_at DATETIME")
-                    if "poll_priority" not in wl_cols:
-                        raw.execute(
-                            "ALTER TABLE watchlist ADD COLUMN poll_priority INTEGER DEFAULT 0 NOT NULL"
-                        )
-
-                # Widen alerts with the columns Phase 2A added.
-                alert_cols = (
-                    _list_columns(raw, "alerts") if "alerts" in existing else []
-                )
-                if "alerts" in existing:
-                    if "mode" not in alert_cols:
-                        raw.execute(
-                            "ALTER TABLE alerts ADD COLUMN mode VARCHAR(16) DEFAULT 'recurring' NOT NULL"
-                        )
-                        raw.execute("UPDATE alerts SET mode='recurring' WHERE mode IS NULL")
-                    if "period_seconds" not in alert_cols:
-                        raw.execute("ALTER TABLE alerts ADD COLUMN period_seconds INTEGER")
-                    if "notify_on_create" not in alert_cols:
-                        raw.execute(
-                            "ALTER TABLE alerts ADD COLUMN notify_on_create BOOLEAN DEFAULT 1 NOT NULL"
-                        )
-                        raw.execute("UPDATE alerts SET notify_on_create=1 WHERE notify_on_create IS NULL")
-                    if "last_evaluated_value" not in alert_cols:
-                        raw.execute("ALTER TABLE alerts ADD COLUMN last_evaluated_value FLOAT")
-                    if "last_fired_value" not in alert_cols:
-                        raw.execute("ALTER TABLE alerts ADD COLUMN last_fired_value FLOAT")
-                    if "armed" not in alert_cols:
-                        raw.execute(
-                            "ALTER TABLE alerts ADD COLUMN armed BOOLEAN DEFAULT 1 NOT NULL"
-                        )
-                        raw.execute("UPDATE alerts SET armed=1 WHERE armed IS NULL")
-                    if "cross_state" not in alert_cols:
-                        raw.execute(
-                            "ALTER TABLE alerts ADD COLUMN cross_state VARCHAR(16) DEFAULT 'reset' NOT NULL"
-                        )
-                        raw.execute("UPDATE alerts SET cross_state='reset' WHERE cross_state IS NULL")
-                    if "updated_at" not in alert_cols:
-                        raw.execute("ALTER TABLE alerts ADD COLUMN updated_at DATETIME")
-                        raw.execute("UPDATE alerts SET updated_at=created_at WHERE updated_at IS NULL")
-
-                # Widen alert_events.
-                ev_cols = (
-                    _list_columns(raw, "alert_events") if "alert_events" in existing else []
-                )
-                if "alert_events" in existing:
-                    if "currency" not in ev_cols:
-                        raw.execute(
-                            "ALTER TABLE alert_events ADD COLUMN currency VARCHAR(8) DEFAULT 'USD' NOT NULL"
-                        )
-                        raw.execute("UPDATE alert_events SET currency='USD' WHERE currency IS NULL")
-                    if "source" not in ev_cols:
-                        raw.execute("ALTER TABLE alert_events ADD COLUMN source VARCHAR(32)")
-                        raw.execute("UPDATE alert_events SET source='unknown' WHERE source IS NULL")
-                    if "data_kind" not in ev_cols:
-                        raw.execute(
-                            "ALTER TABLE alert_events ADD COLUMN data_kind VARCHAR(16) DEFAULT 'live' NOT NULL"
-                        )
-                        raw.execute("UPDATE alert_events SET data_kind='live' WHERE data_kind IS NULL")
-                    if "quote_timestamp" not in ev_cols:
-                        raw.execute("ALTER TABLE alert_events ADD COLUMN quote_timestamp DATETIME")
-                        raw.execute("UPDATE alert_events SET quote_timestamp=fired_at WHERE quote_timestamp IS NULL")
-                    if "fingerprint" not in ev_cols:
-                        raw.execute("ALTER TABLE alert_events ADD COLUMN fingerprint VARCHAR(96)")
-                        # Backfill a unique fingerprint per existing event so
-                        # future migrations / replays cannot collide.
-                        raw.execute(
-                            "UPDATE alert_events SET fingerprint = 'legacy-' || id || '-' || source WHERE fingerprint IS NULL OR fingerprint=''"
-                        )
-                        raw.execute(
-                            "CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_event_fingerprint"
-                            " ON alert_events (fingerprint)"
-                        )
-                    if "outbox_id" not in ev_cols:
-                        raw.execute("ALTER TABLE alert_events ADD COLUMN outbox_id INTEGER")
-
-            # v2 -> v3 : price_observations + relax quote_cache.price nullability.
-            if version < 3:
-                LOG.info("migration.v3 from=%s", version)
-                raw.execute(
-                    "CREATE TABLE IF NOT EXISTS price_observations ("
-                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                    " symbol VARCHAR(32) NOT NULL,"
-                    " asset_kind VARCHAR(16) NOT NULL,"
-                    " price FLOAT NOT NULL,"
-                    " currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
-                    " quote_timestamp DATETIME NOT NULL,"
-                    " source VARCHAR(32) NOT NULL,"
-                    " data_kind VARCHAR(16) DEFAULT 'live' NOT NULL,"
-                    " recorded_at DATETIME NOT NULL"
+                    "CREATE TABLE schema_meta ("
+                    " key VARCHAR(32) PRIMARY KEY,"
+                    " value VARCHAR(64) NOT NULL"
                     ")"
                 )
-                raw.execute(
-                    "CREATE INDEX IF NOT EXISTS ix_obs_symbol_ts"
-                    " ON price_observations (symbol, quote_timestamp)"
-                )
-                # quote_cache.price becomes NULL-able so unavailable rows
-                # don't carry a fabricated zero.
-                existing_qc_cols = _list_columns(raw, "quote_cache")
-                if "price" in existing_qc_cols and "NOT NULL" in (
-                    next(
-                        (r for r in raw.execute("PRAGMA table_info(quote_cache)").fetchall() if r[1] == "price"),
-                        None,
-                    )[3] or ""
-                ):
-                    # SQLite cannot drop NOT NULL without rebuilding the
-                    # table. Recreate quote_cache with the new shape,
-                    # copying data across.
-                    LOG.info("migration.v3.relax_quote_cache_price")
-                    raw.execute("ALTER TABLE quote_cache RENAME TO quote_cache__old")
-                    raw.execute(
-                        "CREATE TABLE quote_cache ("
-                        " symbol VARCHAR(32) PRIMARY KEY,"
-                        " asset_kind VARCHAR(16) NOT NULL,"
-                        " price FLOAT,"
-                        " currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
-                        " change FLOAT,"
-                        " change_percent FLOAT,"
-                        " day_high FLOAT,"
-                        " day_low FLOAT,"
-                        " volume FLOAT,"
-                        " market_cap FLOAT,"
-                        " quote_timestamp DATETIME,"
-                        " source VARCHAR(32) NOT NULL,"
-                        " data_kind VARCHAR(16) DEFAULT 'live' NOT NULL,"
-                        " is_fresh BOOLEAN DEFAULT 0 NOT NULL,"
-                        " fetched_at DATETIME NOT NULL,"
-                        " error TEXT"
-                        ")"
-                    )
-                    # Copy data; tolerate historical rows where price
-                    # was forced to 0.0 on "unavailable" markers.
-                    raw.execute(
-                        "INSERT INTO quote_cache (symbol, asset_kind, price, currency, change,"
-                        " change_percent, day_high, day_low, volume, market_cap,"
-                        " quote_timestamp, source, data_kind, is_fresh, fetched_at, error)"
-                        " SELECT symbol, asset_kind,"
-                        " CASE WHEN data_kind='unavailable' THEN NULL ELSE price END,"
-                        " currency, change, change_percent, day_high, day_low,"
-                        " volume, market_cap, quote_timestamp, source, data_kind,"
-                        " is_fresh, fetched_at, error FROM quote_cache__old"
-                    )
-                    raw.execute("DROP TABLE quote_cache__old")
-                # worker_heartbeat gains polls_skipped and pid columns.
-                existing_hb_cols = _list_columns(raw, "worker_heartbeat")
-                if "worker_heartbeat" in existing and "polls_skipped" not in existing_hb_cols:
-                    raw.execute(
-                        "ALTER TABLE worker_heartbeat ADD COLUMN polls_skipped INTEGER DEFAULT 0 NOT NULL"
-                    )
-                if "worker_heartbeat" in existing and "pid" not in existing_hb_cols:
-                    raw.execute(
-                        "ALTER TABLE worker_heartbeat ADD COLUMN pid INTEGER"
-                    )
-
-                # notification_outbox gains destination_id, locked_by, locked_at.
-                existing_ob_cols = (
-                    _list_columns(raw, "notification_outbox")
-                    if "notification_outbox" in existing
-                    else []
-                )
-                if "notification_outbox" in existing:
-                    if "destination_id" not in existing_ob_cols:
-                        # Existing rows get a placeholder destination id
-                        # so the NOT NULL constraint can be satisfied.
-                        raw.execute(
-                            "ALTER TABLE notification_outbox ADD COLUMN destination_id VARCHAR(64) DEFAULT 'legacy:unknown' NOT NULL"
-                        )
-                    if "locked_by" not in existing_ob_cols:
-                        raw.execute(
-                            "ALTER TABLE notification_outbox ADD COLUMN locked_by VARCHAR(64)"
-                        )
-                    if "locked_at" not in existing_ob_cols:
-                        raw.execute(
-                            "ALTER TABLE notification_outbox ADD COLUMN locked_at DATETIME"
-                        )
-
-                raw.execute(
-                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','3')"
-                )
+            raw.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) "
+                "VALUES('schema_version','2')"
+            )
+            _apply_v1_to_v2(raw, existing)
+        # -------- v2 -> v3 --------
+        if version < 3:
+            LOG.info("migration.v3 from=%s", version)
+            _apply_v2_to_v3(raw, existing)
+        # -------- v3 -> v4 --------
+        if version < 4:
+            LOG.info("migration.v4 from=%s", version)
+            _apply_v3_to_v4(raw, existing)
+        # -------- v4 -> v5 --------
+        if version < 5:
+            LOG.info("migration.v5 from=%s", version)
+            _apply_v4_to_v5(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
         raw.close()
+
+
+def _apply_v1_to_v2(raw, existing: set) -> None:
+    """Add Phase 2A tables and widen Phase 1 tables."""
+    # watchlist: preferred_provider / quote_currency / next_poll_at /
+    # last_poll_at / poll_priority.
+    wl_cols = (
+        _list_columns(raw, "watchlist") if "watchlist" in existing else []
+    )
+    if "watchlist" in existing:
+        if "preferred_provider" not in wl_cols:
+            raw.execute(
+                "ALTER TABLE watchlist ADD COLUMN preferred_provider VARCHAR(32)"
+            )
+        if "quote_currency" not in wl_cols:
+            raw.execute(
+                "ALTER TABLE watchlist ADD COLUMN quote_currency VARCHAR(8) "
+                "DEFAULT 'USD' NOT NULL"
+            )
+            raw.execute(
+                "UPDATE watchlist SET quote_currency='USD' WHERE quote_currency IS NULL"
+            )
+        if "next_poll_at" not in wl_cols:
+            raw.execute("ALTER TABLE watchlist ADD COLUMN next_poll_at DATETIME")
+        if "last_poll_at" not in wl_cols:
+            raw.execute("ALTER TABLE watchlist ADD COLUMN last_poll_at DATETIME")
+        if "poll_priority" not in wl_cols:
+            raw.execute(
+                "ALTER TABLE watchlist ADD COLUMN poll_priority INTEGER DEFAULT 0 NOT NULL"
+            )
+
+    # alerts: mode / period_seconds / notify_on_create / last_evaluated_value /
+    # last_fired_value / armed / cross_state / updated_at.
+    alert_cols = (
+        _list_columns(raw, "alerts") if "alerts" in existing else []
+    )
+    if "alerts" in existing:
+        if "mode" not in alert_cols:
+            raw.execute(
+                "ALTER TABLE alerts ADD COLUMN mode VARCHAR(16) "
+                "DEFAULT 'recurring' NOT NULL"
+            )
+            raw.execute("UPDATE alerts SET mode='recurring' WHERE mode IS NULL")
+        if "period_seconds" not in alert_cols:
+            raw.execute("ALTER TABLE alerts ADD COLUMN period_seconds INTEGER")
+        if "notify_on_create" not in alert_cols:
+            raw.execute(
+                "ALTER TABLE alerts ADD COLUMN notify_on_create BOOLEAN DEFAULT 1 NOT NULL"
+            )
+            raw.execute(
+                "UPDATE alerts SET notify_on_create=1 WHERE notify_on_create IS NULL"
+            )
+        if "last_evaluated_value" not in alert_cols:
+            raw.execute("ALTER TABLE alerts ADD COLUMN last_evaluated_value FLOAT")
+        if "last_fired_value" not in alert_cols:
+            raw.execute("ALTER TABLE alerts ADD COLUMN last_fired_value FLOAT")
+        if "armed" not in alert_cols:
+            raw.execute(
+                "ALTER TABLE alerts ADD COLUMN armed BOOLEAN DEFAULT 1 NOT NULL"
+            )
+            raw.execute("UPDATE alerts SET armed=1 WHERE armed IS NULL")
+        if "cross_state" not in alert_cols:
+            raw.execute(
+                "ALTER TABLE alerts ADD COLUMN cross_state VARCHAR(16) "
+                "DEFAULT 'reset' NOT NULL"
+            )
+            raw.execute(
+                "UPDATE alerts SET cross_state='reset' WHERE cross_state IS NULL"
+            )
+        if "updated_at" not in alert_cols:
+            raw.execute("ALTER TABLE alerts ADD COLUMN updated_at DATETIME")
+            raw.execute(
+                "UPDATE alerts SET updated_at=created_at WHERE updated_at IS NULL"
+            )
+
+    # alert_events: currency / source / data_kind / quote_timestamp /
+    # fingerprint / outbox_id.
+    ev_cols = (
+        _list_columns(raw, "alert_events") if "alert_events" in existing else []
+    )
+    if "alert_events" in existing:
+        if "currency" not in ev_cols:
+            raw.execute(
+                "ALTER TABLE alert_events ADD COLUMN currency VARCHAR(8) "
+                "DEFAULT 'USD' NOT NULL"
+            )
+            raw.execute(
+                "UPDATE alert_events SET currency='USD' WHERE currency IS NULL"
+            )
+        if "source" not in ev_cols:
+            raw.execute("ALTER TABLE alert_events ADD COLUMN source VARCHAR(32)")
+            raw.execute(
+                "UPDATE alert_events SET source='unknown' WHERE source IS NULL"
+            )
+        if "data_kind" not in ev_cols:
+            raw.execute(
+                "ALTER TABLE alert_events ADD COLUMN data_kind VARCHAR(16) "
+                "DEFAULT 'live' NOT NULL"
+            )
+            raw.execute(
+                "UPDATE alert_events SET data_kind='live' WHERE data_kind IS NULL"
+            )
+        if "quote_timestamp" not in ev_cols:
+            raw.execute("ALTER TABLE alert_events ADD COLUMN quote_timestamp DATETIME")
+            raw.execute(
+                "UPDATE alert_events SET quote_timestamp=fired_at "
+                "WHERE quote_timestamp IS NULL"
+            )
+        if "fingerprint" not in ev_cols:
+            raw.execute("ALTER TABLE alert_events ADD COLUMN fingerprint VARCHAR(96)")
+            # Backfill a unique fingerprint per existing event so future
+            # migrations / replays cannot collide.
+            raw.execute(
+                "UPDATE alert_events SET fingerprint = 'legacy-' || id || '-' || source "
+                "WHERE fingerprint IS NULL OR fingerprint=''"
+            )
+            raw.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_event_fingerprint "
+                "ON alert_events (fingerprint)"
+            )
+        if "outbox_id" not in ev_cols:
+            raw.execute("ALTER TABLE alert_events ADD COLUMN outbox_id INTEGER")
+
+
+def _apply_v2_to_v3(raw, existing: set) -> None:
+    """Add price_observations and relax quote_cache.price nullability."""
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS price_observations ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " symbol VARCHAR(32) NOT NULL,"
+        " asset_kind VARCHAR(16) NOT NULL,"
+        " price FLOAT NOT NULL,"
+        " currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
+        " quote_timestamp DATETIME NOT NULL,"
+        " source VARCHAR(32) NOT NULL,"
+        " data_kind VARCHAR(16) DEFAULT 'live' NOT NULL,"
+        " recorded_at DATETIME NOT NULL"
+        ")"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_obs_symbol_ts "
+        "ON price_observations (symbol, quote_timestamp)"
+    )
+    existing_qc_cols = (
+        _list_columns(raw, "quote_cache") if "quote_cache" in existing else []
+    )
+    if "price" in existing_qc_cols and "NOT NULL" in (
+        next(
+            (
+                r
+                for r in raw.execute("PRAGMA table_info(quote_cache)").fetchall()
+                if r[1] == "price"
+            ),
+            None,
+        )[3]
+        or ""
+    ):
+        # SQLite cannot drop NOT NULL without rebuilding the table.
+        LOG.info("migration.v3.relax_quote_cache_price")
+        raw.execute("ALTER TABLE quote_cache RENAME TO quote_cache__old")
+        raw.execute(
+            "CREATE TABLE quote_cache ("
+            " symbol VARCHAR(32) PRIMARY KEY,"
+            " asset_kind VARCHAR(16) NOT NULL,"
+            " price FLOAT,"
+            " currency VARCHAR(8) DEFAULT 'USD' NOT NULL,"
+            " change FLOAT,"
+            " change_percent FLOAT,"
+            " day_high FLOAT,"
+            " day_low FLOAT,"
+            " volume FLOAT,"
+            " market_cap FLOAT,"
+            " quote_timestamp DATETIME,"
+            " source VARCHAR(32) NOT NULL,"
+            " data_kind VARCHAR(16) DEFAULT 'live' NOT NULL,"
+            " is_fresh BOOLEAN DEFAULT 0 NOT NULL,"
+            " fetched_at DATETIME NOT NULL,"
+            " error TEXT"
+            ")"
+        )
+        raw.execute(
+            "INSERT INTO quote_cache (symbol, asset_kind, price, currency, change,"
+            " change_percent, day_high, day_low, volume, market_cap,"
+            " quote_timestamp, source, data_kind, is_fresh, fetched_at, error)"
+            " SELECT symbol, asset_kind,"
+            " CASE WHEN data_kind='unavailable' THEN NULL ELSE price END,"
+            " currency, change, change_percent, day_high, day_low,"
+            " volume, market_cap, quote_timestamp, source, data_kind,"
+            " is_fresh, fetched_at, error FROM quote_cache__old"
+        )
+        raw.execute("DROP TABLE quote_cache__old")
+
+    existing_hb_cols = (
+        _list_columns(raw, "worker_heartbeat")
+        if "worker_heartbeat" in existing
+        else []
+    )
+    if "worker_heartbeat" in existing:
+        if "polls_skipped" not in existing_hb_cols:
+            raw.execute(
+                "ALTER TABLE worker_heartbeat ADD COLUMN polls_skipped "
+                "INTEGER DEFAULT 0 NOT NULL"
+            )
+        if "pid" not in existing_hb_cols:
+            raw.execute("ALTER TABLE worker_heartbeat ADD COLUMN pid INTEGER")
+
+    existing_ob_cols = (
+        _list_columns(raw, "notification_outbox")
+        if "notification_outbox" in existing
+        else []
+    )
+    if "notification_outbox" in existing:
+        if "destination_id" not in existing_ob_cols:
+            raw.execute(
+                "ALTER TABLE notification_outbox ADD COLUMN destination_id "
+                "VARCHAR(64) DEFAULT 'legacy:unknown' NOT NULL"
+            )
+        if "locked_by" not in existing_ob_cols:
+            raw.execute(
+                "ALTER TABLE notification_outbox ADD COLUMN locked_by VARCHAR(64)"
+            )
+        if "locked_at" not in existing_ob_cols:
+            raw.execute(
+                "ALTER TABLE notification_outbox ADD COLUMN locked_at DATETIME"
+            )
+
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','3')"
+    )
+
+
+def _apply_v3_to_v4(raw, existing: set) -> None:
+    """Add alerts.last_reset_at for the notify_on_create=False reset-detection."""
+    existing_alert_cols = (
+        _list_columns(raw, "alerts") if "alerts" in existing else []
+    )
+    if "alerts" in existing and "last_reset_at" not in existing_alert_cols:
+        raw.execute("ALTER TABLE alerts ADD COLUMN last_reset_at DATETIME")
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','4')"
+    )
+
+
+def _apply_v4_to_v5(raw, existing: set) -> None:
+    """Add alerts.last_was_triggered for reset-detection."""
+    existing_alert_cols = (
+        _list_columns(raw, "alerts") if "alerts" in existing else []
+    )
+    if "alerts" in existing and "last_was_triggered" not in existing_alert_cols:
+        raw.execute(
+            "ALTER TABLE alerts ADD COLUMN last_was_triggered BOOLEAN "
+            "DEFAULT 0 NOT NULL"
+        )
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','5')"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -971,6 +1044,7 @@ def mark_alert_reset(alert_id: int, value: float) -> None:
         rule.armed = True
         rule.cross_state = "reset"
         rule.last_evaluated_value = value
+        rule.last_reset_at = datetime.now(timezone.utc)
 
 
 def recent_alert_events(limit: int = 50) -> List[AlertEvent]:

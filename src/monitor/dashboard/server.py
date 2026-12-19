@@ -243,24 +243,48 @@ def _client_is_local(request: Request) -> bool:
 def _require_auth(request: Request) -> None:
     """Authentication rules:
 
-    - If ``MONITOR_API_TOKEN`` is configured, every request that does
-      **not** originate from a loopback client must present a matching
-      bearer token.
-    - If ``MONITOR_API_TOKEN`` is empty AND the request does not
-      originate from loopback, the request is rejected (403).
-    - Loopback requests are always allowed so the dashboard remains
-      usable on the local machine during development.
+    - ``MONITOR_DASHBOARD_AUTH_REQUIRE_FOR_LOCAL=1`` forces auth on
+      loopback too (the recommended setting before any remote
+      deployment).
+    - Otherwise:
+        * ``MONITOR_API_TOKEN`` set + non-loopback -> must present a
+          valid ``Authorization: Bearer <token>`` header (401 otherwise).
+        * ``MONITOR_API_TOKEN`` set + loopback -> allowed (dev
+          convenience).
+        * No token + loopback -> allowed.
+        * No token + non-loopback -> refused (403).
     """
+    import os
+
     settings = get_settings()
     expected = settings.monitor_api_token or None
     is_local = _client_is_local(request)
 
+    strict = os.environ.get("MONITOR_DASHBOARD_AUTH_REQUIRE_FOR_LOCAL", "").strip() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    # Strict mode: enforce auth on loopback too once a token is set.
+    if expected and strict and is_local:
+        provided = _extract_token(request)
+        if provided is None or not secrets.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=(
+                    "loopback authentication required: set "
+                    "Authorization: Bearer <token> or unset "
+                    "MONITOR_DASHBOARD_AUTH_REQUIRE_FOR_LOCAL"
+                ),
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return
+
     if is_local and not expected:
-        # No token configured AND loopback -> allow (dev convenience).
         return
 
     if not expected:
-        # No token configured AND non-loopback -> refuse.
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
@@ -269,7 +293,6 @@ def _require_auth(request: Request) -> None:
             ),
         )
 
-    # Token configured: enforce on non-loopback; allow loopback.
     if is_local:
         return
 
@@ -771,6 +794,7 @@ def _alert_to_dict(rule: AlertRule) -> dict:
         "armed": rule.armed,
         "cross_state": rule.cross_state,
         "last_evaluated_value": rule.last_evaluated_value,
+        "last_reset_at": rule.last_reset_at.isoformat() if rule.last_reset_at else None,
         "last_fired_at": rule.last_fired_at.isoformat() if rule.last_fired_at else None,
         "last_fired_value": rule.last_fired_value,
         "created_at": rule.created_at.isoformat(),

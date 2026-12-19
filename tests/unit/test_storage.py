@@ -235,11 +235,11 @@ def test_migrate_from_phase1_preserves_data(tmp_path: Path, monkeypatch: pytest.
     # Schema version should now be 3.
     with db.session_scope() as s:
         row = s.execute(select(SchemaMeta).where(SchemaMeta.key == "schema_version")).scalar_one()
-        assert int(row.value) == 3
+        assert int(row.value) == db.SCHEMA_VERSION
 
 
 def test_migrate_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    db_path = tmp_path / "phase1.sqlite"
+    db_path = tmp_path / "monitor.sqlite"
     _phase1_schema_init(
         db_path,
         watchlist_rows=[("AAPL", "stock")],
@@ -254,7 +254,7 @@ def test_migrate_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db.engine()
     with db.session_scope() as s:
         row = s.execute(select(SchemaMeta).where(SchemaMeta.key == "schema_version")).scalar_one()
-        assert int(row.value) == 3
+        assert int(row.value) == db.SCHEMA_VERSION
 
 
 def test_migrate_keeps_existing_user_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -284,7 +284,7 @@ def test_migrate_keeps_existing_user_database(tmp_path: Path, monkeypatch: pytes
     conn = sqlite3.connect(str(db_path))
     row = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
     conn.close()
-    assert int(row[0]) == 3
+    assert int(row[0]) == db.SCHEMA_VERSION
 
 
 # ---------------------------------------------------------------------------

@@ -159,26 +159,56 @@ class NotificationDispatcher:
             return []
         results: List[NotificationResult] = []
         for dest in self._destinations:
-            apprise_client = apprise.Apprise()
-            try:
-                apprise_client.add(dest.url)
-            except Exception as exc:  # noqa: BLE001
-                results.append(
-                    NotificationResult(target=dest.url_id, success=False, error=_safe_error_message(str(exc)))
-                )
-                LOG.warning("notify.init.failed destination_id=%s err=%s", dest.url_id, _safe_error_message(str(exc)))
-                continue
-            try:
-                ok = apprise_client.notify(title=title, body=body)
-            except Exception as exc:  # noqa: BLE001
-                results.append(
-                    NotificationResult(target=dest.url_id, success=False, error=_safe_error_message(str(exc)))
-                )
-                LOG.warning("notify.send.error destination_id=%s err=%s", dest.url_id, _safe_error_message(str(exc)))
-                continue
-            results.append(NotificationResult(target=dest.url_id, success=bool(ok)))
-            LOG.info("notify.sent destination_id=%s ok=%s", dest.url_id, ok)
+            results.append(self._send_one(dest, title, body))
         return results
+
+    def notify_one(
+        self, destination_id: str, title: str, body: str
+    ) -> Optional[NotificationResult]:
+        """Send a single notification to a single, designated destination.
+
+        Returns ``None`` when ``destination_id`` is not one of the
+        configured destinations (caller should treat that as a
+        permanent configuration error rather than retrying).
+        """
+        dest = next((d for d in self._destinations if d.url_id == destination_id), None)
+        if dest is None:
+            LOG.error(
+                "notify.unknown_destination destination_id=%s known=%s",
+                destination_id,
+                [d.url_id for d in self._destinations],
+            )
+            return None
+        return self._send_one(dest, title, body)
+
+    def _send_one(
+        self, dest: "Destination", title: str, body: str
+    ) -> NotificationResult:
+        apprise_client = apprise.Apprise()
+        try:
+            apprise_client.add(dest.url)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning(
+                "notify.init.failed destination_id=%s err=%s",
+                dest.url_id,
+                _safe_error_message(str(exc)),
+            )
+            return NotificationResult(
+                target=dest.url_id, success=False, error=_safe_error_message(str(exc))
+            )
+        try:
+            ok = apprise_client.notify(title=title, body=body)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning(
+                "notify.send.error destination_id=%s err=%s",
+                dest.url_id,
+                _safe_error_message(str(exc)),
+            )
+            return NotificationResult(
+                target=dest.url_id, success=False, error=_safe_error_message(str(exc))
+            )
+        LOG.info("notify.sent destination_id=%s ok=%s", dest.url_id, ok)
+        return NotificationResult(target=dest.url_id, success=bool(ok))
 
 
 __all__ = ["Destination", "NotificationDispatcher", "NotificationResult"]
