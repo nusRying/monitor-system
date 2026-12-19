@@ -1,8 +1,13 @@
 # Supervisor Report — Phase 1
 
-> Status snapshot handed to the Supervisor Agent.
-> Branch: **`dev/phase-1-foundation`**
-> Date prepared: 2026-12-19
+> ⚠ **Superseded by [`SUPERVISOR_REPORT_PHASE_2A.md`](./SUPERVISOR_REPORT_PHASE_2A.md).**
+> The Phase 1 commit (`42bc5af`) shipped without the
+> `src/monitor/storage/` source files because of an unrestricted
+> `storage/` rule in `.gitignore`. Phase 2A
+> (branch `dev/phase-2a-reliability`) repairs the repository, adds
+> the standalone monitor-worker, durable notification outbox,
+> currency-aware portfolio, and the full test suite. Please review the
+> Phase 2A report for the up-to-date state.
 
 ## 1. Environment and repository audit
 

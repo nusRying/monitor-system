@@ -1,0 +1,19 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-9.1.1, pluggy-1.6.0
+rootdir: C:\Users\Umair\AppData\Local\Temp\opencode\monitor-system-clean
+configfile: pytest.ini (WARNING: ignoring pytest config in pyproject.toml!)
+testpaths: tests
+plugins: anyio-4.15.1, langsmith-0.4.4, platformdirs-4.12.4
+collected 55 items
+
+tests\unit\test_alerts.py ......                                         [ 10%]
+tests\unit\test_clean_import.py .                                        [ 12%]
+tests\unit\test_dashboard.py ............                                [ 34%]
+tests\unit\test_dispatcher.py ...                                        [ 40%]
+tests\unit\test_providers_live.py ....                                   [ 49%]
+tests\unit\test_rate_limiter.py .....                                    [ 58%]
+tests\unit\test_storage.py ..........                                    [ 76%]
+tests\unit\test_types.py .....                                           [ 85%]
+tests\unit\test_worker.py ........                                       [100%]
+
+============================= 55 passed in 11.61s =============================
