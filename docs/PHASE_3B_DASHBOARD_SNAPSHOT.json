@@ -1,0 +1,301 @@
+{
+  "opportunities_by_kind": {
+    "stock": [
+      {
+        "symbol": "AAPL",
+        "asset_kind": "stock",
+        "model_id": "equity-v2",
+        "overall_score": 69.5,
+        "valuation_score": 55.0,
+        "quality_score": 83.0,
+        "growth_score": 0.0,
+        "momentum_score": 63.0,
+        "risk_score": 77.0,
+        "data_completeness": 0.8,
+        "is_actionable": true,
+        "positives": [
+          "High quality (margins/ROE)",
+          "Low realised volatility"
+        ],
+        "negatives": []
+      },
+      {
+        "symbol": "NVDA",
+        "asset_kind": "stock",
+        "model_id": "equity-v2",
+        "overall_score": 65.2,
+        "valuation_score": 25.0,
+        "quality_score": 90.0,
+        "growth_score": 90.0,
+        "momentum_score": 77.0,
+        "risk_score": 47.0,
+        "data_completeness": 1.0,
+        "is_actionable": true,
+        "positives": [
+          "High quality (margins/ROE)",
+          "Strong YoY growth",
+          "Strong recent momentum"
+        ],
+        "negatives": [
+          "Expensive on multiple metrics"
+        ]
+      },
+      {
+        "symbol": "MSFT",
+        "asset_kind": "stock",
+        "model_id": "equity-v2",
+        "overall_score": 64.7,
+        "valuation_score": 25.0,
+        "quality_score": 90.0,
+        "growth_score": 0.0,
+        "momentum_score": 77.0,
+        "risk_score": 77.0,
+        "data_completeness": 0.8,
+        "is_actionable": true,
+        "positives": [
+          "High quality (margins/ROE)",
+          "Strong recent momentum",
+          "Low realised volatility"
+        ],
+        "negatives": [
+          "Expensive on multiple metrics"
+        ]
+      }
+    ],
+    "etf": [
+      {
+        "symbol": "SPY",
+        "overall_score": 70.0,
+        "data_completeness": 0.5,
+        "is_actionable": false
+      },
+      {
+        "symbol": "QQQ",
+        "overall_score": 70.0,
+        "data_completeness": 0.5,
+        "is_actionable": false
+      }
+    ],
+    "crypto": [
+      {
+        "symbol": "COIN:BITCOIN",
+        "overall_score": 76.3,
+        "data_completeness": 0.8,
+        "is_actionable": true
+      },
+      {
+        "symbol": "COIN:ETHEREUM",
+        "overall_score": 73.7,
+        "data_completeness": 0.8,
+        "is_actionable": true
+      }
+    ]
+  },
+  "insufficient_data": [
+    {
+      "symbol": "XYZ",
+      "asset_kind": "stock",
+      "reason": "nsufficient price history: 30 bars; need 250"
+    },
+    {
+      "symbol": "NVDA",
+      "asset_kind": "stock",
+      "reason": "nsufficient price history: 50 bars; need 250"
+    },
+    {
+      "symbol": "AAPL",
+      "asset_kind": "stock",
+      "reason": "nsufficient price history: 100 bars; need 250"
+    },
+    {
+      "symbol": "COIN:BITCOIN",
+      "asset_kind": "crypto",
+      "reason": "nsufficient price history: 80 bars; need 90"
+    }
+  ],
+  "universe": {
+    "stock": [
+      "AAPL",
+      "MSFT",
+      "GOOGL",
+      "AMZN",
+      "META",
+      "NFLX",
+      "NVDA",
+      "AMD",
+      "AVGO",
+      "TSM",
+      "QCOM",
+      "TXN",
+      "INTC",
+      "MU",
+      "JPM",
+      "BAC",
+      "WFC",
+      "XOM",
+      "CVX",
+      "JNJ",
+      "PG",
+      "KO",
+      "PEP",
+      "MCD",
+      "SHOP",
+      "SNOW",
+      "DDOG",
+      "NET",
+      "CRWD",
+      "PANW",
+      "ZS",
+      "V",
+      "MA",
+      "ADBE",
+      "COST",
+      "HD",
+      "LOW",
+      "UNH",
+      "LLY",
+      "PFE",
+      "ABBV",
+      "MRK",
+      "TMO",
+      "ABT",
+      "NKE",
+      "SBUX",
+      "TGT",
+      "WMT",
+      "CAT",
+      "DE",
+      "BA",
+      "GE",
+      "LIN",
+      "DIS",
+      "T",
+      "COIN",
+      "MSTR"
+    ],
+    "etf": [
+      "SPY",
+      "QQQ",
+      "VOO",
+      "VTI",
+      "DIA",
+      "IWM",
+      "SCHB",
+      "XLK",
+      "XLF",
+      "XLE",
+      "XLV",
+      "XLY",
+      "XLP",
+      "XLI",
+      "XLB",
+      "XLU",
+      "VGT",
+      "SOXX",
+      "SMH",
+      "IBB",
+      "KOMP",
+      "AGG",
+      "BND",
+      "TLT",
+      "HYG",
+      "LQD"
+    ],
+    "crypto": [
+      "COIN:bitcoin",
+      "COIN:ethereum",
+      "COIN:solana",
+      "COIN:binancecoin",
+      "COIN:cardano",
+      "COIN:polkadot",
+      "COIN:chainlink",
+      "COIN:avalanche-2",
+      "COIN:polygon",
+      "COIN:uniswap",
+      "COIN:litecoin",
+      "COIN:stellar",
+      "COIN:cosmos",
+      "COIN:monero",
+      "COIN:tron",
+      "COIN:filecoin",
+      "COIN:near",
+      "COIN:aptos",
+      "COIN:sui",
+      "COIN:arbitrum",
+      "COIN:optimism",
+      "COIN:hedera-hashgraph",
+      "COIN:maker",
+      "COIN:render-token",
+      "COIN:the-graph",
+      "COIN:fantom",
+      "COIN:sei-network",
+      "COIN:injective-protocol",
+      "COIN:celo",
+      "COIN:kava",
+      "COIN:threshold"
+    ]
+  },
+  "schedule": {
+    "daily_hour_utc": 6,
+    "weekly_day": 0,
+    "weekly_hour_utc": 6,
+    "telegram_enabled": true
+  },
+  "daily_report": {
+    "id": 1,
+    "period": "daily",
+    "period_start": "2026-12-19T00:00:00",
+    "period_end": "2026-12-19T16:59:58.539876",
+    "delivered": false,
+    "body_markdown": "*Monitor System research - daily-2026-12-19*\n\n*Top candidates*\n  - `equity` *AAPL* - score 69.5\n  - `equity` *NVDA* - score 65.2\n  - `equity` *MSFT* - score 64.7\n  - `crypto` *COIN:BITCOIN* - score 76.3\n  - `crypto` *COIN:ETHEREUM* - score 73.7\n\n*Recent news*\n  - [NVDA reports record data-center revenue](https://example.com/nvda-q3) (NVDA)\n\n*Risk warnings*\n  - Personal-use scoring model; weights are a starting configuration, not a proven investment strategy.\n  - 3 symbols were excluded for insufficient data.\n\n_These scores are a starting configuration, not a proven investment strategy. Verify every signal with your own research._",
+    "payload": {
+      "period_label": "daily-2026-12-19",
+      "candidates": [
+        {
+          "class": "equity",
+          "symbol": "AAPL",
+          "overall_score": 69.5,
+          "data_completeness": 0.8
+        },
+        {
+          "class": "equity",
+          "symbol": "NVDA",
+          "overall_score": 65.2,
+          "data_completeness": 1.0
+        },
+        {
+          "class": "equity",
+          "symbol": "MSFT",
+          "overall_score": 64.7,
+          "data_completeness": 0.8
+        },
+        {
+          "class": "crypto",
+          "symbol": "COIN:BITCOIN",
+          "overall_score": 76.3,
+          "data_completeness": 0.8
+        },
+        {
+          "class": "crypto",
+          "symbol": "COIN:ETHEREUM",
+          "overall_score": 73.7,
+          "data_completeness": 0.8
+        }
+      ],
+      "score_deltas": [],
+      "notable_news": [
+        {
+          "title": "NVDA reports record data-center revenue",
+          "url": "https://example.com/nvda-q3",
+          "symbols": "NVDA"
+        }
+      ],
+      "upcoming_events": [],
+      "risk_warnings": [
+        "Personal-use scoring model; weights are a starting configuration, not a proven investment strategy.",
+        "3 symbols were excluded for insufficient data."
+      ]
+    }
+  },
+  "captured_at": "2026-12-19T16:59:58.358724+00:00"
+}
