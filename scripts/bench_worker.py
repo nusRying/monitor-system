@@ -1,5 +1,7 @@
-"""Standalone end-to-end benchmark: spawn the worker with a synthetic large
-watchlist, run for a few seconds, and report metrics.
+"""Watchlist-size benchmark for Phase 2B.
+
+Same harness as Phase 2A's bench_worker.py but against the new
+standalone worker with a 5 ms synthetic provider latency.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from monitor.worker import MonitorWorker  # noqa: E402
 class CountingProvider(base_mod.MarketDataProvider):
     name = "fake"
 
-    def __init__(self, latency_seconds: float = 0.01):
+    def __init__(self, latency_seconds: float = 0.005):
         self.latency = latency_seconds
         self.calls = 0
         self.success_calls = 0
@@ -74,18 +76,15 @@ def populate(n: int, fail_every: int = 0) -> list:
 
 
 def benchmark(n: int, duration_seconds: float = 3.0, fail_every: int = 0):
-    # Reset everything
     db.reset_engine()
     populate(n, fail_every=fail_every)
     reg = CountingRegistry()
     orig = reg_mod.ProviderRegistry
     reg_mod.ProviderRegistry = lambda: reg
     try:
-        worker = MonitorWorker(worker_id=f"bench-{n}")
-        worker.limiter.min_interval = 0.0
-        worker.limiter.BACKOFF_BASE_SECONDS = 0.01
+        worker = MonitorWorker(worker_id=f"bench-{n}", min_provider_interval=0.0)
         t0 = time.monotonic()
-        worker.start()
+        worker.start(background=True)
         time.sleep(duration_seconds)
         worker.stop()
         elapsed = time.monotonic() - t0
@@ -104,6 +103,7 @@ def benchmark(n: int, duration_seconds: float = 3.0, fail_every: int = 0):
         "unavailable_rows": len(unavailable),
         "tick_count": worker.status.tick_count,
         "symbols_tracked": worker.status.symbols_tracked,
+        "alerts_fired": worker.status.alerts_fired,
     }
 
 
