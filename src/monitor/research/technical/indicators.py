@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional
 
 import numpy as np
@@ -54,7 +54,7 @@ class IndicatorSet:
     volume_trend_30d: Optional[str] = None  # "increasing" / "decreasing" / "stable"
     support_estimate: Optional[float] = None
     resistance_estimate: Optional[float] = None
-    computed_at: datetime = field(default_factory=datetime.utcnow)
+    computed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> dict:
         return {

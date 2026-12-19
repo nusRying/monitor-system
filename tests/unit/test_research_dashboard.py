@@ -29,45 +29,45 @@ def client():
 
 
 def _seed_score(symbol: str, kind: str = "stock", score: float = 70.0) -> ResearchScore:
+    """Build a deterministic ResearchScore matching the Phase 3B scoring model."""
+    if kind == "stock":
+        model_id = scoring.EQUITY_MODEL_VERSION
+    elif kind == "etf":
+        model_id = scoring.ETF_MODEL_VERSION
+    elif kind == "crypto":
+        model_id = scoring.CRYPTO_MODEL_VERSION
+    else:
+        raise ValueError(f"unknown asset_kind '{kind}'")
     return ResearchScore(
         symbol=symbol,
         asset_kind=kind,
-        model_id=scoring.EQUITY_MODEL_VERSION if kind == "stock" else scoring.ETF_MODEL_VERSION,
-        overall_score=score,
+        model_id=model_id,
+        model_version=scoring.MODEL_VERSION,
+        model_score=score,
         valuation_score=score,
         quality_score=score,
         growth_score=score,
         momentum_score=score,
         risk_score=score,
         data_completeness=0.8,
+        category_coverage={"valuation": 1, "quality": 1, "growth": 1, "momentum": 1, "risk": 1},
+        required_evidence_met=True,
+        is_stale=False,
+        is_actionable=True,
         rationale={"valuation": f"Score {score:.0f}/100."},
         positives=[],
         negatives=[],
         risks=["Read the docs"],
-        is_complete=True,
+        missing_metrics=[],
+        metrics_as_of=datetime.now(timezone.utc),
+        data_freshness_days=0,
+        raw_inputs={},
     )
 
 
 def test_opportunities_endpoint_returns_persisted_snapshots(client):
     snap = _seed_score("AAPL", "stock", 84.0)
-    db.record_research_snapshot(
-        symbol=snap.symbol,
-        asset_kind=snap.asset_kind,
-        model_id=snap.model_id,
-        scoring_model_version=snap.model_id.split("-")[-1],
-        overall_score=snap.overall_score,
-        valuation_score=snap.valuation_score,
-        quality_score=snap.quality_score,
-        growth_score=snap.growth_score,
-        momentum_score=snap.momentum_score,
-        risk_score=snap.risk_score,
-        data_completeness=snap.data_completeness,
-        rationale=snap.rationale,
-        risks=snap.risks,
-        positives=snap.positives,
-        negatives=snap.negatives,
-        is_complete=snap.is_complete,
-    )
+    db.record_research_snapshot(score=snap)
     r = client.get("/api/research/opportunities?asset_kind=stock&min_score=80&limit=5")
     assert r.status_code == 200
     body = r.json()
@@ -125,24 +125,7 @@ def test_reports_endpoint_returns_recent_reports(client):
 
 def test_snapshot_endpoint_finds_matching_symbol(client):
     snap = _seed_score("MSFT", "stock", 75.0)
-    db.record_research_snapshot(
-        symbol=snap.symbol,
-        asset_kind=snap.asset_kind,
-        model_id=snap.model_id,
-        scoring_model_version=snap.model_id.split("-")[-1],
-        overall_score=snap.overall_score,
-        valuation_score=snap.valuation_score,
-        quality_score=snap.quality_score,
-        growth_score=snap.growth_score,
-        momentum_score=snap.momentum_score,
-        risk_score=snap.risk_score,
-        data_completeness=snap.data_completeness,
-        rationale=snap.rationale,
-        risks=snap.risks,
-        positives=snap.positives,
-        negatives=snap.negatives,
-        is_complete=snap.is_complete,
-    )
+    db.record_research_snapshot(score=snap)
     r = client.get("/api/research/snapshot/MSFT")
     assert r.status_code == 200
     body = r.json()

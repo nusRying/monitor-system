@@ -308,8 +308,27 @@ class ResearchScore:
 # ---------------------------------------------------------------------------
 
 
-def valuation_score_equity(inputs: EquityInputs) -> Optional[float]:
-    """Average valuation buckets present in inputs."""
+def valuation_score_equity(
+    inputs=None,
+    *,
+    trailing_pe: Optional[float] = None,
+    price_to_book: Optional[float] = None,
+    price_to_sales: Optional[float] = None,
+    earnings_yield: Optional[float] = None,
+) -> Optional[float]:
+    """Average valuation buckets present in inputs.
+
+    Accepts either an :class:`EquityInputs` (preferred) or the legacy
+    keyword-only interface used by the Phase 3 unit tests.  When
+    ``inputs`` is provided the keyword arguments are ignored.
+    """
+    if inputs is None:
+        inputs = EquityInputs(
+            trailing_pe=trailing_pe,
+            price_to_book=price_to_book,
+            price_to_sales=price_to_sales,
+            earnings_yield=earnings_yield,
+        )
     components = []
     if inputs.trailing_pe is not None:
         if inputs.trailing_pe <= 0:
@@ -352,7 +371,37 @@ def valuation_score_equity(inputs: EquityInputs) -> Optional[float]:
     return sum(components) / len(components)
 
 
-def quality_score_equity(inputs: EquityInputs) -> Optional[float]:
+def quality_score_equity(
+    inputs=None,
+    *,
+    gross_margin: Optional[float] = None,
+    operating_margin: Optional[float] = None,
+    roe: Optional[float] = None,
+    debt_to_equity: Optional[float] = None,
+    free_cash_flow_positive: Optional[bool] = None,
+    free_cash_flow: Optional[float] = None,
+) -> Optional[float]:
+    """Average quality buckets present in inputs.
+
+    Accepts either an :class:`EquityInputs` (preferred) or the legacy
+    keyword-only interface used by the Phase 3 unit tests.
+    """
+    if inputs is None:
+        # The legacy test passed ``free_cash_flow_positive=True``.  Map
+        # that to ``free_cash_flow > 0`` so the quality bucket lights up
+        # without changing the underlying score formula.
+        fcf_value: Optional[float] = free_cash_flow
+        if fcf_value is None and free_cash_flow_positive is True:
+            fcf_value = 1.0
+        if fcf_value is None and free_cash_flow_positive is False:
+            fcf_value = -1.0
+        inputs = EquityInputs(
+            gross_margin=gross_margin,
+            operating_margin=operating_margin,
+            roe=roe,
+            debt_to_equity=debt_to_equity,
+            free_cash_flow=fcf_value,
+        )
     components = []
     if inputs.gross_margin is not None:
         if inputs.gross_margin > 0.6:
@@ -397,7 +446,24 @@ def quality_score_equity(inputs: EquityInputs) -> Optional[float]:
     return sum(components) / len(components)
 
 
-def growth_score_equity(inputs: EquityInputs) -> Optional[float]:
+def growth_score_equity(
+    inputs=None,
+    *,
+    revenue_yoy: Optional[float] = None,
+    earnings_yoy: Optional[float] = None,
+    fcf_yoy: Optional[float] = None,
+) -> Optional[float]:
+    """Average growth buckets present in inputs.
+
+    Accepts either an :class:`EquityInputs` (preferred) or the legacy
+    keyword-only interface used by the Phase 3 unit tests.
+    """
+    if inputs is None:
+        inputs = EquityInputs(
+            revenue_yoy=revenue_yoy,
+            earnings_yoy=earnings_yoy,
+            fcf_yoy=fcf_yoy,
+        )
     components = []
     for v in (inputs.revenue_yoy, inputs.earnings_yoy, inputs.fcf_yoy):
         if v is None:
@@ -417,7 +483,24 @@ def growth_score_equity(inputs: EquityInputs) -> Optional[float]:
     return sum(components) / len(components)
 
 
-def momentum_score_equity(inputs: EquityInputs) -> Optional[float]:
+def momentum_score_equity(
+    inputs=None,
+    *,
+    return_3m: Optional[float] = None,
+    return_1y: Optional[float] = None,
+    rsi_14: Optional[float] = None,
+) -> Optional[float]:
+    """Average momentum buckets present in inputs.
+
+    Accepts either an :class:`EquityInputs` (preferred) or the legacy
+    keyword-only interface used by the Phase 3 unit tests.
+    """
+    if inputs is None:
+        inputs = EquityInputs(
+            return_3m=return_3m,
+            return_1y=return_1y,
+            rsi_14=rsi_14,
+        )
     components = []
     if inputs.return_3m is not None:
         if inputs.return_3m > 15:
@@ -453,7 +536,24 @@ def momentum_score_equity(inputs: EquityInputs) -> Optional[float]:
     return sum(components) / len(components)
 
 
-def risk_score_equity(inputs: EquityInputs) -> Optional[float]:
+def risk_score_equity(
+    inputs=None,
+    *,
+    volatility_30d: Optional[float] = None,
+    max_drawdown: Optional[float] = None,
+    beta: Optional[float] = None,
+) -> Optional[float]:
+    """Average risk buckets present in inputs.
+
+    Accepts either an :class:`EquityInputs` (preferred) or the legacy
+    keyword-only interface used by the Phase 3 unit tests.
+    """
+    if inputs is None:
+        inputs = EquityInputs(
+            volatility_30d=volatility_30d,
+            max_drawdown=max_drawdown,
+            beta=beta,
+        )
     components = []
     if inputs.volatility_30d is not None:
         if inputs.volatility_30d < 0.15:
@@ -637,6 +737,19 @@ def _is_stale(inputs: object, mandatory: dict, now: Optional[datetime] = None) -
     if days > mandatory["max_stale_days_fundamentals"]:
         return True
     return False
+
+
+def _model_id_for(asset_kind: str) -> str:
+    """Resolve a model_id for an asset kind. Used by the dashboard.
+
+    Pure dispatch; no network. Kept here so ``monitor.research.models.scoring``
+    is the single source of truth for model identifiers.
+    """
+    return {
+        "stock": EQUITY_MODEL_VERSION,
+        "etf": ETF_MODEL_VERSION,
+        "crypto": CRYPTO_MODEL_VERSION,
+    }.get(asset_kind, EQUITY_MODEL_VERSION)
 
 
 def _base_risks(asset_kind: str) -> List[str]:
@@ -987,19 +1100,24 @@ __all__ = [
     "CRYPTO_MANDATORY",
     "CRYPTO_MODEL_VERSION",
     "CRYPTO_WEIGHTS",
+    "CryptoInputs",
     "EQUITY_MANDATORY",
     "EQUITY_MODEL_VERSION",
     "EQUITY_WEIGHTS",
     "ETF_MANDATORY",
     "ETF_MODEL_VERSION",
     "ETF_WEIGHTS",
-    "CryptoInputs",
     "EquityInputs",
     "EtfInputs",
     "FundamentalObservation",
     "MODEL_RULES",
     "MODEL_VERSION",
     "ResearchScore",
+    "_base_risks",
+    "_evidence_met",
+    "_freshness_days",
+    "_is_stale",
+    "_model_id_for",
     "score_crypto",
     "score_equity",
     "score_etf",

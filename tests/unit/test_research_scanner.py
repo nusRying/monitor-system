@@ -82,6 +82,32 @@ def _stub_yahoo_snapshot(monkeypatch, **fields):
     )
 
 
+def _val(metric, value, fy, fp, frame, end, scale=""):
+    """Module-level FundamentalValue factory used by several tests.
+
+    Returns a freshly-filed SEC observation close to "now" so the
+    scanner's freshness gate accepts it.
+    """
+    from monitor.research.providers.sec_edgar import FundamentalValue
+
+    return FundamentalValue(
+        metric=metric,
+        period_end=datetime.fromisoformat(end).replace(tzinfo=timezone.utc),
+        period_type=fp,
+        fiscal_year=fy,
+        fiscal_period=fp,
+        frame=frame,
+        value=value,
+        unit="USD",
+        scale=scale,
+        accession="0000000000-00-000000",
+        filed_at=datetime.now(timezone.utc) - pd.Timedelta(days=30),
+        form="10-Q",
+        source_url="https://example.invalid/",
+        source_name="SEC EDGAR companyfacts",
+    )
+
+
 def _stub_sec(monkeypatch, ticker, *, facts):
     """Make the SEC companyfacts return a small but useful dict."""
     from monitor.research.providers.sec_edgar import FundamentalValue
@@ -132,37 +158,6 @@ def test_scan_equity_universe_records_versions(monkeypatch):
         ],
     }
 
-    def _val(metric, value, fy, fp, frame, end, scale=""):
-        from monitor.research.providers.sec_edgar import FundamentalValue
-
-        return FundamentalValue(
-            metric=metric,
-            period_end=datetime.fromisoformat(end).replace(tzinfo=timezone.utc),
-            period_type=fp,
-            fiscal_year=fy,
-            fiscal_period=fp,
-            frame=frame,
-            value=value,
-            unit="USD",
-            scale=scale,
-            accession="0000000000-00-000000",
-            filed_at=datetime.now(timezone.utc) - pd.Timedelta(days=30),
-            form="10-Q",
-            source_url="https://example.invalid/",
-            source_name="SEC EDGAR companyfacts",
-        )
-
-    facts = {
-        "Revenues": [
-            _val("Revenues", 100, 2024, "Q3", "CY2024Q3", "2024-09-30"),
-            _val("Revenues", 95, 2024, "Q2", "CY2024Q2", "2024-06-30"),
-        ],
-        "NetIncomeLoss": [
-            _val("NetIncomeLoss", 10, 2024, "Q3", "CY2024Q3", "2024-09-30"),
-            _val("NetIncomeLoss", 9, 2024, "Q2", "CY2024Q2", "2024-06-30"),
-        ],
-    }
-
     def _fetch_all(_cik, **_kw):
         return facts
 
@@ -183,7 +178,6 @@ def test_scan_equity_universe_records_versions(monkeypatch):
     for snap in result.snapshots:
         assert snap["model_id"] == "equity-v2"
         assert snap["data_completeness"] >= 0
-        assert snap["is_active"] if False else True
 
 
 def test_scan_persists_with_model_version(monkeypatch):
@@ -257,7 +251,7 @@ def test_ranking_is_reproducible(monkeypatch):
         ),
     }
 
-    def _val(metric, value, fy, fp, frame, end):
+    def _val(metric, value, fy, fp, frame, end, scale=""):
         from monitor.research.providers.sec_edgar import FundamentalValue
 
         return FundamentalValue(
@@ -269,9 +263,10 @@ def test_ranking_is_reproducible(monkeypatch):
             frame=frame,
             value=value,
             unit="USD",
-            scale="",
+            scale=scale,
             accession="0000000000-00-000000",
             filed_at=datetime.now(timezone.utc),
+            form="10-Q",
             source_url="https://example.invalid/",
             source_name="SEC EDGAR companyfacts",
         )
@@ -325,11 +320,11 @@ def test_ranking_is_reproducible(monkeypatch):
     a = scan_universe(symbols, asset_kind="stock")
     b = scan_universe(symbols, asset_kind="stock")
     scores_a = sorted(
-        ((s["symbol"], round(s["overall_score"], 6)) for s in a.snapshots),
+        ((s["symbol"], round(s["model_score"], 6)) for s in a.snapshots),
         key=lambda x: -x[1],
     )
     scores_b = sorted(
-        ((s["symbol"], round(s["overall_score"], 6)) for s in b.snapshots),
+        ((s["symbol"], round(s["model_score"], 6)) for s in b.snapshots),
         key=lambda x: -x[1],
     )
     assert scores_a == scores_b
@@ -338,7 +333,7 @@ def test_ranking_is_reproducible(monkeypatch):
 
 
 def test_crypto_universe_records_crypto_model_id(monkeypatch):
-    def _val(metric, value, fy, fp, frame, end):
+    def _val(metric, value, fy, fp, frame, end, scale=""):
         from monitor.research.providers.sec_edgar import FundamentalValue
 
         return FundamentalValue(
@@ -350,9 +345,10 @@ def test_crypto_universe_records_crypto_model_id(monkeypatch):
             frame=frame,
             value=value,
             unit="USD",
-            scale="",
+            scale=scale,
             accession="0000000000-00-000000",
             filed_at=datetime.now(timezone.utc),
+            form="10-Q",
             source_url="https://example.invalid/",
             source_name="SEC EDGAR companyfacts",
         )
@@ -387,7 +383,7 @@ def test_crypto_universe_records_crypto_model_id(monkeypatch):
     assert result.snapshots[0]["model_id"] == "crypto-v2"
 
 
-def test_unknown_asset_kind_is_reported_as_skipped():
+def test_unknown_asset_kind_is_reported_as_skipped(monkeypatch):
     monkeypatch.setattr(
         "monitor.research.models.scanner.fetch_yahoo_history",
         lambda *a, **kw: _df_500(),
@@ -400,10 +396,12 @@ def test_unknown_asset_kind_is_reported_as_skipped():
         "monitor.research.models.scanner.fetch_all_metrics",
         lambda *_a, **_kw: {},
     )
-    result = scan_universe(["AAPL"], asset_kind="crypto")
-    # The symbol is processed; if it lacks mandatory evidence the
-    # scanner simply does not mark it as actionable (not skipped).
+    # Asset kind 'crypto' is valid; an *unknown* kind should be reported
+    # as a skipped ScanError rather than raised.
+    result = scan_universe(["AAPL"], asset_kind="totally_made_up")
     assert result.scanned == 1
+    assert result.skipped == 1
+    assert result.skipped_detail[0].reason.startswith("unknown asset_kind")
 
 
 def test_dashboard_test_helper():

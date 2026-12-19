@@ -771,6 +771,11 @@ def _register_routes(app: FastAPI) -> None:
         first; if none exist the dashboard triggers a synchronous
         single-symbol scan so the response is always truthful.
         """
+        from monitor.research.models.scoring import (
+            CRYPTO_MODEL_VERSION,
+            EQUITY_MODEL_VERSION,
+        )
+
         sym = symbol.upper().replace("COIN:", "")
         asset_kind = "crypto" if sym.startswith("COIN:") or symbol.upper().startswith("COIN:") else "stock"
         snap = db.latest_research_snapshot(

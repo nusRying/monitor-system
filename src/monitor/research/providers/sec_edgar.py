@@ -60,7 +60,7 @@ class _RateLimiter:
 
     def wait(self) -> None:
         now = time.monotonic()
-        delta = self._min_INTERVAL - (now - self._last)
+        delta = self._min_interval - (now - self._last)
         if delta > 0:
             time.sleep(delta)
         self._last = time.monotonic()
@@ -220,6 +220,16 @@ class FundamentalValue:
     source_url: str  # archival URL
     source_name: str = "SEC EDGAR companyfacts"
 
+    # Phase 3 compatibility aliases. Some older call-sites (and tests)
+    # used ``end`` for ``period_end`` and ``val`` for ``value``.
+    @property
+    def end(self) -> datetime:
+        return self.period_end
+
+    @property
+    def val(self) -> float:
+        return self.value
+
     def to_dict(self) -> dict:
         return {
             "metric": self.metric,
@@ -366,8 +376,13 @@ def fetch_metric(
     metric: str,
     *,
     user_agent: str = DEFAULT_USER_AGENT,
+    max_periods: Optional[int] = None,
 ) -> List[FundamentalValue]:
-    """Fetch one metric across all reported periods, deduped, sorted."""
+    """Fetch one metric across all reported periods, deduped, sorted.
+
+    ``max_periods`` (optional) trims the returned list to the most-recent
+    ``N`` observations after sorting.
+    """
     cik_clean = cik.strip().zfill(10)
     payload = _request(
         f"/api/xbrl/companyfacts/CIK{cik_clean}.json",
@@ -388,7 +403,10 @@ def fetch_metric(
             if parsed is not None:
                 out.append(parsed)
     out = _dedupe_prefer_recent(out)
-    out.sort(key=lambda r: (r.period_end, r.filed_at))
+    out.sort(key=lambda r: (r.period_end, r.filed_at), reverse=True)
+    if max_periods is not None and max_periods >= 0:
+        # Return the most-recent N observations (descending order).
+        out = out[:max_periods] if max_periods > 0 else []
     return out
 
 
@@ -612,7 +630,151 @@ FUNDAMENTAL_VALUES_FOR_TESTS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Compatibility shims (Phase 3 -> Phase 3B).
+#
+# The rewrite reorganised the public surface and removed a few small
+# helpers that the test suite and the dashboard still reference.  We
+# re-export them as thin aliases so existing call-sites keep working
+# without re-introducing the legacy implementation.  These names are
+# documented as "phase 3 compatibility" - new code should prefer the
+# canonical names.
+# ---------------------------------------------------------------------------
+
+
+# Map short metric names used by the tests / dashboard to the canonical
+# US-GAAP XBRL concept name.  ``None`` for unknown names.
+CONCEPT_FOR: Dict[str, str] = {
+    "revenue": "Revenues",
+    "net_income": "NetIncomeLoss",
+    "earnings_per_share_diluted": "EarningsPerShareDiluted",
+    "operating_income": "OperatingIncomeLoss",
+    "gross_profit": "GrossProfit",
+    "research_and_development": "ResearchAndDevelopmentExpense",
+    "operating_cash_flow": "NetCashProvidedByUsedInOperatingActivities",
+    "capital_expenditures": "PaymentsToAcquirePropertyPlantAndEquipment",
+    "stockholders_equity": "StockholdersEquity",
+    "assets": "Assets",
+    "liabilities": "Liabilities",
+    "long_term_debt": "LongTermDebtNoncurrent",
+    "shares_outstanding": "CommonStockSharesOutstanding",
+    "weighted_avg_diluted_shares": "WeightedAverageNumberOfDilutedSharesOutstanding",
+}
+
+
+def concept_for(name: str) -> Optional[str]:
+    """Look up the canonical US-GAAP concept for ``name``.
+
+    Returns ``None`` for unknown / non-mapped names. Pure function; safe
+    to call from the dashboard without network access.
+    """
+    if not name:
+        return None
+    return CONCEPT_FOR.get(str(name).strip().lower())
+
+
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def metric_slug(name: str) -> str:
+    """Return a deterministic lower-case slug suitable for a fingerprint column.
+
+    The algorithm mirrors the Phase 3 implementation:
+
+    1. Tokenise on any non-alphanumeric run.
+    2. Drop ``"and"`` so ``"R and D"`` collapses to ``"rd"``.
+    3. Merge single-letter tokens with the previous token so
+       ``"R&D"`` -> ``"rd"`` and ``"R&D Expense"`` -> ``"rd_expense"``.
+    4. Join with ``"_"`` and trim leading/trailing underscores.
+
+    Falls back to ``"metric"`` for empty inputs.
+    """
+    if not name:
+        return ""
+    lowered = str(name).lower()
+    raw_tokens = [t for t in _SLUG_RE.split(lowered) if t]
+    merged: List[str] = []
+    for tok in raw_tokens:
+        if tok == "and":
+            continue
+        if merged and len(tok) == 1:
+            merged[-1] = merged[-1] + tok
+            continue
+        if merged and tok.isalpha() and len(merged[-1]) == 1:
+            merged[-1] = merged[-1] + tok
+            continue
+        merged.append(tok)
+    slug = "_".join(merged)
+    return slug or "metric"
+
+
+# ``fetch_concept`` is the public name the Phase 3 tests used. The
+# rewrite introduced ``fetch_metric`` with the same semantics; keep the
+# alias so callers (and tests) that target the old name keep working.
+#
+# The original ``fetch_concept`` also accepted a simpler per-concept
+# payload shape (``{"units": {"USD": [...]}}``) so legacy test stubs
+# could patch ``_request`` with a hand-written dict. The new
+# ``fetch_metric`` expects the full companyfacts nested shape
+# (``{"facts": {"us-gaap": {"Revenues": {"units": {"USD": [...]}}}}}``).
+# Detect both shapes transparently.
+
+
+def fetch_concept(
+    cik: str,
+    metric: str,
+    *,
+    user_agent: str = DEFAULT_USER_AGENT,
+    max_periods: Optional[int] = None,
+) -> List[FundamentalValue]:
+    """Compatibility alias for :func:`fetch_metric`.
+
+    The Phase 3 test fixtures stub ``_request`` with the simpler
+    per-concept payload shape; this wrapper accepts both the nested
+    companyfacts shape and the legacy flat shape.
+    """
+    cik_clean = cik.strip().zfill(10)
+    payload = _request(
+        f"/api/xbrl/companyfacts/CIK{cik_clean}.json",
+        user_agent=user_agent,
+    )
+    if not isinstance(payload, dict):
+        return []
+    # Legacy shape: {"units": {"USD": [...]}}
+    if "units" in payload and "facts" not in payload:
+        flat = {
+            "facts": {
+                "us-gaap": {
+                    metric: {
+                        "units": payload.get("units") or {},
+                    }
+                }
+            }
+        }
+        payload = flat
+    facts = payload.get("facts", {})
+    us_gaap = facts.get("us-gaap", {})
+    concept = us_gaap.get(metric)
+    if not concept:
+        return []
+    units = concept.get("units", {})
+    out: List[FundamentalValue] = []
+    for unit_key, rows in units.items():
+        if not isinstance(rows, list):
+            continue
+        for rec in rows:
+            parsed = _parse_one_record(metric, unit_key, rec)
+            if parsed is not None:
+                out.append(parsed)
+    out = _dedupe_prefer_recent(out)
+    out.sort(key=lambda r: (r.period_end, r.filed_at), reverse=True)
+    if max_periods is not None and max_periods >= 0:
+        out = out[:max_periods] if max_periods > 0 else []
+    return out
+
+
 __all__ = [
+    "CONCEPT_FOR",
     "DEFAULT_USER_AGENT",
     "FUNDAMENTAL_VALUES_FOR_TESTS",
     "ForeignIssuerError",
@@ -625,11 +787,14 @@ __all__ = [
     "compute_operating_margin",
     "compute_roe",
     "compute_yoy",
+    "concept_for",
     "configure_rate_limit",
     "fetch_all_metrics",
     "fetch_company_facts",
+    "fetch_concept",
     "fetch_metric",
     "latest_period",
+    "metric_slug",
     "prior_year_period",
     "reset_ticker_table_cache",
     "resolve_cik",

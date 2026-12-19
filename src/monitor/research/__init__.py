@@ -72,16 +72,23 @@ from monitor.research.providers.sec_edgar import (
     compute_operating_margin,
     compute_roe,
     compute_yoy,
+    concept_for,
     configure_rate_limit,
     fetch_all_metrics,
     fetch_company_facts,
+    fetch_concept,
     fetch_metric,
     latest_period,
+    metric_slug,
     prior_year_period,
     reset_ticker_table_cache,
     resolve_cik,
     resolve_ciks,
 )
+
+
+# Backwards-compatible alias used by older tests / dashboard mocks.
+fetch_metrics_for_ticker = fetch_all_metrics
 from monitor.research.providers.yahoo_ratios import (
     YahooRatioSnapshot,
     fetch_ratio_snapshot,
@@ -147,8 +154,11 @@ __all__ = [
     "compute_yoy",
     "compute_indicators",
     "configure_rate_limit",
+    "concept_for",
     "fetch_all_metrics",
     "fetch_company_facts",
+    "fetch_concept",
+    "fetch_metrics_for_ticker",
     "fetch_crypto_fundamentals",
     "fetch_equity_fundamentals",
     "fetch_etf_fundamentals",
@@ -159,6 +169,7 @@ __all__ = [
     "ingest_sec_filings",
     "latest_period",
     "latest_reports",
+    "metric_slug",
     "prior_year_period",
     "recent_news",
     "render_markdown",
