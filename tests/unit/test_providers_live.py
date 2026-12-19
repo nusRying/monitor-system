@@ -68,6 +68,8 @@ def test_coingecko_quote_is_valid():
         q = p.get_quote("COIN:bitcoin", AssetKind.CRYPTO)
     except RateLimitedError:
         pytest.skip("CoinGecko rate-limited")
+    if q.data_kind == "unavailable":
+        pytest.skip("CoinGecko returned no data for this symbol")
     assert q.is_valid_price() is True
     assert q.currency == "USD"
     assert q.source == "coingecko"
