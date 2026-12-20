@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 class Base(DeclarativeBase):
@@ -363,6 +363,9 @@ class ResearchSnapshot(Base):
     # persistent job / universe provenance so every row can be
     # reproduced and attributed to a specific scheduler / manual run.
     observation_as_of: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    # Phase 4A: market-data timestamp (latest bar in the source price
+    # history).  Tracked independently of the GAAP filing date.
+    market_data_as_of: Mapped[Optional[datetime]] = mapped_column(DateTime)
     computed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     scan_job_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
     universe_kind: Mapped[Optional[str]] = mapped_column(String(16))
@@ -407,6 +410,7 @@ class ResearchSnapshot(Base):
             "indicator_metrics": _load(self.indicator_metrics_json),
             "sources": _load(self.sources_json),
             "metrics_as_of": self.metrics_as_of.isoformat() if self.metrics_as_of else None,
+            "market_data_as_of": self.market_data_as_of.isoformat() if self.market_data_as_of else None,
             "data_freshness_days": self.data_freshness_days,
             "observation_as_of": self.observation_as_of.isoformat() if self.observation_as_of else None,
             "computed_at": self.computed_at.isoformat() if self.computed_at else None,

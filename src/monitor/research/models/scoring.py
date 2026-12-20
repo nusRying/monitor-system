@@ -74,6 +74,14 @@ EQUITY_MANDATORY = {
     "require_trailing_pe": True,
     "max_stale_days_fundamentals": 540,
     "max_stale_days_valuation": 365,
+    # Phase 4A: separate market-data freshness window.  The scanner
+    # records ``market_data_as_of`` (the latest bar's date) alongside
+    # the fundamentals so the ranking layer can require BOTH to be
+    # within their respective windows.  We deliberately keep the
+    # market window shorter than the fundamentals window so a stale
+    # quote (the more volatile signal) disqualifies the snapshot
+    # while old GAAP filings do not.
+    "max_stale_days_market_data": 7,
 }
 ETF_MANDATORY = {
     "valuation": True,
@@ -81,6 +89,7 @@ ETF_MANDATORY = {
     "require_volatility": True,
     "max_stale_days_fundamentals": 365,
     "max_stale_days_valuation": 365,
+    "max_stale_days_market_data": 7,
 }
 CRYPTO_MANDATORY = {
     "valuation": False,
@@ -88,6 +97,9 @@ CRYPTO_MANDATORY = {
     "require_volatility_or_market_cap": True,
     "max_stale_days_fundamentals": 60,
     "max_stale_days_valuation": 60,
+    # Crypto trades 24/7; the market window is the same as the
+    # fundamental window.
+    "max_stale_days_market_data": 60,
 }
 
 
@@ -143,6 +155,8 @@ class EquityInputs:
     fundamentals: List[FundamentalObservation] = field(default_factory=list)
     metrics_as_of: Optional[datetime] = None  # when the most-recent
     # observation was filed / refreshed.
+    market_data_as_of: Optional[datetime] = None  # latest bar in the
+    # source price history.
 
     def category_counts(self) -> Dict[str, int]:
         """Count populated metrics per category. Avoids double-counting
@@ -192,6 +206,7 @@ class EtfInputs:
     return_1y: Optional[float] = None
     volatility_30d: Optional[float] = None
     metrics_as_of: Optional[datetime] = None
+    market_data_as_of: Optional[datetime] = None
 
     def category_counts(self) -> Dict[str, int]:
         return {
@@ -221,6 +236,7 @@ class CryptoInputs:
     max_drawdown: Optional[float] = None
     developer_activity_score: Optional[float] = None
     metrics_as_of: Optional[datetime] = None
+    market_data_as_of: Optional[datetime] = None
 
     def category_counts(self) -> Dict[str, int]:
         return {
@@ -279,6 +295,10 @@ class ResearchScore:
     # dashboard so it can render "not modelled" rather than a fake
     # zero.
     unsupported_fields: List[str] = field(default_factory=list)
+    # Phase 4A: separate market-data timestamp.  ``metrics_as_of`` is
+    # the GAAP filing timestamp; ``market_data_as_of`` is the latest
+    # bar's date.  The two windows are tracked independently.
+    market_data_as_of: Optional[datetime] = None
     metrics_as_of: Optional[datetime] = None
     data_freshness_days: Optional[int] = None
     # Original inputs the model saw (for audit).
@@ -738,14 +758,37 @@ def _freshness_days(
 
 
 def _is_stale(inputs: object, mandatory: dict, now: Optional[datetime] = None) -> bool:
+    """Stale if EITHER the fundamentals OR the market data window is
+    exceeded.  ``_freshness_days`` reads ``metrics_as_of`` (the
+    source filing timestamp); ``_market_freshness_days`` reads
+    ``market_data_as_of`` (the latest bar's date).  Phase 4A treats
+    them as separate signals with separate thresholds.
+    """
     as_of = getattr(inputs, "metrics_as_of", None)
     if as_of is None:
         return True
-    days = _freshness_days(inputs, now=now)
-    if days is None:
-        return True
+    if as_of.tzinfo is None:
+        as_of = as_of.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    days = max(0, int((ref - as_of).total_seconds() // 86400))
     if days > mandatory["max_stale_days_fundamentals"]:
         return True
+    # Market data window: only checked if the caller populated it.
+    # When ``market_data_as_of`` is None (older snapshots that pre-date
+    # Phase 4A), we don't penalise - the snapshot was recorded under
+    # the old rules and shouldn't be reclassified retrospectively.
+    market_as_of = getattr(inputs, "market_data_as_of", None)
+    if market_as_of is not None:
+        if market_as_of.tzinfo is None:
+            market_as_of = market_as_of.replace(tzinfo=timezone.utc)
+        market_days = max(
+            0, int((ref - market_as_of).total_seconds() // 86400)
+        )
+        if market_days > mandatory.get(
+            "max_stale_days_market_data",
+            mandatory["max_stale_days_fundamentals"],
+        ):
+            return True
     return False
 
 
@@ -932,6 +975,7 @@ def score_equity(
         risks=_base_risks("stock"),
         missing_metrics=missing,
         metrics_as_of=inputs.metrics_as_of,
+        market_data_as_of=inputs.market_data_as_of,
         data_freshness_days=_freshness_days(inputs, now=now),
         raw_inputs=raw_inputs,
     )
@@ -1032,6 +1076,7 @@ def score_etf(
         missing_metrics=missing,
         unsupported_fields=unsupported,
         metrics_as_of=inputs.metrics_as_of,
+        market_data_as_of=inputs.market_data_as_of,
         data_freshness_days=_freshness_days(inputs, now=now),
         raw_inputs=raw_inputs,
     )
@@ -1136,6 +1181,7 @@ def score_crypto(
         risks=_base_risks("crypto"),
         missing_metrics=missing,
         metrics_as_of=inputs.metrics_as_of,
+        market_data_as_of=inputs.market_data_as_of,
         data_freshness_days=_freshness_days(inputs, now=now),
         raw_inputs=raw_inputs,
     )

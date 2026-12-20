@@ -680,19 +680,26 @@ def build_equity_inputs(
     """Merge the fundamental and technical sub-score inputs.
 
     Indicators provide the momentum / risk sub-scores (returns,
-    volatility, drawdown, RSI). The metrics_as_of on the inputs is the
-    most-recent timestamp across both sources.
+    volatility, drawdown, RSI). The ``metrics_as_of`` on the inputs is
+    the most-recent SEC filing timestamp; ``market_data_as_of`` is
+    the latest bar's date (from the indicator set).
     """
     inputs = fundamentals.inputs
     if indicators is not None and inputs.metrics_as_of is None:
         inputs.metrics_as_of = indicators.computed_at
     elif indicators is not None:
-        # Use the most-recent timestamp across both.
         if (
             inputs.metrics_as_of is None
             or indicators.computed_at > inputs.metrics_as_of
         ):
             inputs.metrics_as_of = indicators.computed_at
+
+    # Phase 4A: separate market-data timestamp.  This is the latest
+    # bar's date in the Yahoo history; freshness is tracked
+    # independently of the GAAP filing date so a stale quote
+    # disqualifies the snapshot while old GAAP filings do not.
+    if indicators is not None:
+        inputs.market_data_as_of = indicators.observation_as_of
 
     if indicators is not None:
         inputs.return_3m = indicators.return_3m
@@ -845,6 +852,7 @@ def scan_one(
             indicators.computed_at if indicators else fundamentals.metrics_as_of
         )
         if indicators is not None:
+            inputs.market_data_as_of = indicators.observation_as_of
             inputs.return_3m = indicators.return_3m
             inputs.return_1y = indicators.return_1y
             inputs.volatility_30d = indicators.volatility_30d
@@ -854,6 +862,7 @@ def scan_one(
         fundamentals = fetch_crypto_fundamentals(sym, yahoo_history=df)
         inputs = fundamentals
         if indicators is not None:
+            inputs.market_data_as_of = indicators.observation_as_of
             inputs.return_3m = indicators.return_3m
             inputs.return_1y = indicators.return_1y
             inputs.volatility_30d = indicators.volatility_30d

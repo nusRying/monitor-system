@@ -29,10 +29,14 @@ from monitor.research.models.scanner import (
 
 
 def _df_500() -> pd.DataFrame:
-    """500 daily bars — enough for SMA200 / 1y returns / 2y comp."""
-    import numpy as np
+    """500 daily bars — enough for SMA200 / 1y returns / 2y comp.
 
-    idx = pd.date_range("2024-12-01", periods=500, freq="1d")
+    Phase 4A: anchored at ``now`` so the latest bar is fresh enough
+    to pass the 7-day market-data freshness window.
+    """
+    import numpy as np
+    end = pd.Timestamp.utcnow().normalize()  # today midnight UTC
+    idx = pd.date_range(end=end, periods=500, freq="1D")
     base = np.linspace(80, 120, len(idx))
     noise = np.sin(np.arange(len(idx))) * 2
     close = base + noise

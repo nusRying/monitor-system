@@ -284,6 +284,10 @@ def migrate(db_path: Path) -> None:
         if version < 10:
             LOG.info("migration.v10 from=%s", version)
             _apply_v9_to_v10(raw, existing)
+        # -------- v10 -> v11 --------
+        if version < 11:
+            LOG.info("migration.v11 from=%s", version)
+            _apply_v10_to_v11(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -671,6 +675,28 @@ def _apply_v9_to_v10(raw, existing: set) -> None:
     )
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','10')"
+    )
+
+
+def _apply_v10_to_v11(raw, existing: set) -> None:
+    """Add ``research_snapshots.market_data_as_of``.
+
+    Phase 4A tracks market-data freshness (latest bar in the source
+    price history) independently of the GAAP filing date so a stale
+    quote can disqualify the snapshot while old filings do not.
+    """
+    if "research_snapshots" not in existing:
+        raw.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','11')"
+        )
+        return
+    rs_cols = _list_columns(raw, "research_snapshots")
+    if "market_data_as_of" not in rs_cols:
+        raw.execute(
+            "ALTER TABLE research_snapshots ADD COLUMN market_data_as_of DATETIME"
+        )
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','11')"
     )
 
 
@@ -1764,6 +1790,7 @@ def record_research_snapshot(
         indicator_metrics_json=json.dumps(indicator_metrics or {}, default=str),
         sources_json=json.dumps(sources or [], default=str),
         metrics_as_of=score.metrics_as_of,
+        market_data_as_of=getattr(score, "market_data_as_of", None),
         data_freshness_days=score.data_freshness_days,
         observation_as_of=observation_as_of,
         computed_at=computed_at or datetime.now(timezone.utc),
@@ -1826,34 +1853,79 @@ def record_research_snapshot(
 
 
 def _recompute_freshness(snapshot, now: Optional[datetime] = None) -> "ResearchSnapshot":
-    """Recompute ``is_stale`` on a snapshot row using its stored
-    ``metrics_as_of`` and the supplied ``now``.
+    """Recompute ``is_stale`` and ``data_freshness_days`` on a snapshot
+    row using its stored timestamps and the supplied ``now``.
 
     Phase 3B invariant: freshness is computed from the *source*
-    timestamp, not the ``captured_at`` clock.  A snapshot whose
-    ``metrics_as_of`` is older than the mandatory staleness threshold
-    must report ``is_stale=True`` even if the row was written moments
-    ago (e.g. back-fill from a delayed upstream).
+    timestamps, not the ``captured_at`` clock.  A snapshot whose
+    ``metrics_as_of`` or ``market_data_as_of`` is older than the
+    per-asset-class threshold must report ``is_stale=True`` even if
+    the row was written moments ago (e.g. back-fill from a delayed
+    upstream).
+
+    Phase 4A: ``metrics_as_of`` (fundamentals) and
+    ``market_data_as_of`` (latest price bar) are tracked
+    independently.  We pick the tighter of the two windows for the
+    asset class so a stale quote disqualifies the snapshot
+    immediately.
 
     The mutation is in-place on the SQLAlchemy row.
     """
     if snapshot is None:
         return snapshot
-    if snapshot.metrics_as_of is None:
-        snapshot.is_stale = True
+    if snapshot.asset_kind not in {"stock", "etf", "crypto"}:
         return snapshot
-    # Phase 3B freshness: 540 days for fundamentals (mirrors
-    # EQUITY_MANDATORY['max_stale_days_fundamentals']).  This is the
-    # safe upper bound; per-asset-class values are passed in by the
-    # ranking helpers when they need finer control.
+    mandatory = _mandatory_for_kind(snapshot.asset_kind)
     ref = now or datetime.now(timezone.utc)
-    as_of = snapshot.metrics_as_of
+
+    fund_days = _age_days(snapshot.metrics_as_of, ref)
+    if fund_days is None:
+        snapshot.is_stale = True
+        snapshot.data_freshness_days = None
+        return snapshot
+    market_days = _age_days(snapshot.market_data_as_of, ref)
+    fund_cutoff = mandatory["max_stale_days_fundamentals"]
+    market_cutoff = mandatory.get(
+        "max_stale_days_market_data", fund_cutoff
+    )
+    stale = fund_days > fund_cutoff
+    if market_days is not None and market_days > market_cutoff:
+        stale = True
+    snapshot.is_stale = stale
+    # ``data_freshness_days`` reflects the tighter of the two windows
+    # so the dashboard can show the binding constraint.
+    snapshot.data_freshness_days = max(
+        0, int(max(fund_days, market_days or 0))
+    )
+    return snapshot
+
+
+def _age_days(
+    as_of: Optional[datetime], ref: datetime
+) -> Optional[float]:
+    if as_of is None:
+        return None
     if as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=timezone.utc)
-    age_days = (ref - as_of).total_seconds() / 86400.0
-    snapshot.is_stale = age_days > 540
-    snapshot.data_freshness_days = max(0, int(age_days))
-    return snapshot
+    return max(0.0, (ref - as_of).total_seconds() / 86400.0)
+
+
+def _mandatory_for_kind(asset_kind: str) -> Dict:
+    """Resolve the freshness / gating dict for an asset kind.
+
+    Re-imported lazily so the storage module stays import-order
+    independent of the scoring module.
+    """
+    from monitor.research.models.scoring import (
+        EQUITY_MANDATORY,
+        ETF_MANDATORY,
+        CRYPTO_MANDATORY,
+    )
+    return {
+        "stock": EQUITY_MANDATORY,
+        "etf": ETF_MANDATORY,
+        "crypto": CRYPTO_MANDATORY,
+    }[asset_kind]
 
 
 def latest_research_snapshot(
