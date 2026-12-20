@@ -1,0 +1,568 @@
+{
+  "ticker_resolution": {
+    "NVDA": "0001045810",
+    "AMD": "0000002488",
+    "MSFT": "0000789019",
+    "SPY": "0000884394"
+  },
+  "fundamentals_per_symbol": {
+    "NVDA": {
+      "Revenues": {
+        "value": 4097860000.0,
+        "unit": "USD",
+        "period_end": "2008-01-27T00:00:00+00:00",
+        "filed_at": "2010-03-18T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+      },
+      "NetIncomeLoss": {
+        "value": 797645000.0,
+        "unit": "USD",
+        "period_end": "2008-01-27T00:00:00+00:00",
+        "filed_at": "2010-03-18T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+      },
+      "Assets": {
+        "value": 3350727000.0,
+        "unit": "USD",
+        "period_end": "2009-01-25T00:00:00+00:00",
+        "filed_at": "2009-08-20T00:00:00+00:00",
+        "form": "10-Q",
+        "fiscal_year": 2009,
+        "fiscal_period": "Q2",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+      },
+      "StockholdersEquity": {
+        "value": 2006919000.0,
+        "unit": "USD",
+        "period_end": "2007-01-28T00:00:00+00:00",
+        "filed_at": "2010-03-18T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+      }
+    },
+    "AMD": {
+      "Revenues": {
+        "value": 1151000000.0,
+        "unit": "USD",
+        "period_end": "2017-07-01T00:00:00+00:00",
+        "filed_at": "2018-08-02T00:00:00+00:00",
+        "form": "10-Q",
+        "fiscal_year": 2018,
+        "fiscal_period": "Q2",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=2488&type=10-&dateb=&owner=include&count=40"
+      },
+      "NetIncomeLoss": {
+        "value": 471000000.0,
+        "unit": "USD",
+        "period_end": "2010-12-25T00:00:00+00:00",
+        "filed_at": "2013-02-21T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2012,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      },
+      "Assets": {
+        "value": 9078000000.0,
+        "unit": "USD",
+        "period_end": "2009-12-26T00:00:00+00:00",
+        "filed_at": "2010-08-04T00:00:00+00:00",
+        "form": "10-Q",
+        "fiscal_year": 2010,
+        "fiscal_period": "Q2",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      },
+      "StockholdersEquity": {
+        "value": 3230000000.0,
+        "unit": "USD",
+        "period_end": "2007-12-29T00:00:00+00:00",
+        "filed_at": "2011-02-18T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      }
+    },
+    "MSFT": {
+      "Revenues": {
+        "value": 13762000000.0,
+        "unit": "USD",
+        "period_end": "2007-09-30T00:00:00+00:00",
+        "filed_at": "2010-07-30T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      },
+      "NetIncomeLoss": {
+        "value": 4289000000.0,
+        "unit": "USD",
+        "period_end": "2007-09-30T00:00:00+00:00",
+        "filed_at": "2010-07-30T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      },
+      "Assets": {
+        "value": 77888000000.0,
+        "unit": "USD",
+        "period_end": "2009-06-30T00:00:00+00:00",
+        "filed_at": "2009-10-23T00:00:00+00:00",
+        "form": "10-Q",
+        "fiscal_year": 2010,
+        "fiscal_period": "Q1",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      },
+      "StockholdersEquity": {
+        "value": 36286000000.0,
+        "unit": "USD",
+        "period_end": "2008-06-30T00:00:00+00:00",
+        "filed_at": "2010-07-30T00:00:00+00:00",
+        "form": "10-K",
+        "fiscal_year": 2010,
+        "fiscal_period": "FY",
+        "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+      }
+    }
+  },
+  "scan_results": [
+    {
+      "symbol": "NVDA",
+      "asset_kind": "stock",
+      "resolved_provider": "Yahoo Finance",
+      "cik": "0001045810",
+      "snapshot_id": 2,
+      "historical_observation_count": 251,
+      "latest_market_data_timestamp": "2026-12-18T14:30:00",
+      "retrieved_fundamentals": {
+        "Revenues": {
+          "value": 4097860000.0,
+          "unit": "USD",
+          "period_end": "2008-01-27T00:00:00+00:00",
+          "filed_at": "2010-03-18T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+        },
+        "NetIncomeLoss": {
+          "value": 797645000.0,
+          "unit": "USD",
+          "period_end": "2008-01-27T00:00:00+00:00",
+          "filed_at": "2010-03-18T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+        },
+        "Assets": {
+          "value": 3350727000.0,
+          "unit": "USD",
+          "period_end": "2009-01-25T00:00:00+00:00",
+          "filed_at": "2009-08-20T00:00:00+00:00",
+          "form": "10-Q",
+          "fiscal_year": 2009,
+          "fiscal_period": "Q2",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+        },
+        "StockholdersEquity": {
+          "value": 2006919000.0,
+          "unit": "USD",
+          "period_end": "2007-01-28T00:00:00+00:00",
+          "filed_at": "2010-03-18T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1045810&type=10-&dateb=&owner=include&count=40"
+        }
+      },
+      "data_provenance": {
+        "sec_user_agent": "MonitorSystem research@example.com",
+        "yahoo_endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/",
+        "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
+      },
+      "model_id": "equity-v2",
+      "model_score": 48.26,
+      "category_coverage": {
+        "valuation": 0,
+        "quality": 3,
+        "growth": 0,
+        "momentum": 3,
+        "risk": 2
+      },
+      "data_completeness": 0.4444,
+      "is_actionable": false,
+      "required_evidence_met": false,
+      "is_stale": false,
+      "missing_metrics": [
+        "valuation",
+        "growth"
+      ],
+      "unsupported_fields": [],
+      "metrics_as_of": "2026-12-20T06:14:07.951797+00:00",
+      "data_freshness_days": 0,
+      "eligibility_reasons": {
+        "is_actionable": false,
+        "required_evidence_met": false,
+        "is_stale": false,
+        "missing_metrics": [
+          "valuation",
+          "growth"
+        ],
+        "data_completeness": 0.4444,
+        "note": "actionable requires evidence_met AND not stale"
+      },
+      "snapshot_persisted_id": 2
+    },
+    {
+      "symbol": "AMD",
+      "asset_kind": "stock",
+      "resolved_provider": "Yahoo Finance",
+      "cik": "0000002488",
+      "snapshot_id": 4,
+      "historical_observation_count": 251,
+      "latest_market_data_timestamp": "2026-12-18T14:30:00",
+      "retrieved_fundamentals": {
+        "Revenues": {
+          "value": 1151000000.0,
+          "unit": "USD",
+          "period_end": "2017-07-01T00:00:00+00:00",
+          "filed_at": "2018-08-02T00:00:00+00:00",
+          "form": "10-Q",
+          "fiscal_year": 2018,
+          "fiscal_period": "Q2",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=2488&type=10-&dateb=&owner=include&count=40"
+        },
+        "NetIncomeLoss": {
+          "value": 471000000.0,
+          "unit": "USD",
+          "period_end": "2010-12-25T00:00:00+00:00",
+          "filed_at": "2013-02-21T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2012,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        },
+        "Assets": {
+          "value": 9078000000.0,
+          "unit": "USD",
+          "period_end": "2009-12-26T00:00:00+00:00",
+          "filed_at": "2010-08-04T00:00:00+00:00",
+          "form": "10-Q",
+          "fiscal_year": 2010,
+          "fiscal_period": "Q2",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        },
+        "StockholdersEquity": {
+          "value": 3230000000.0,
+          "unit": "USD",
+          "period_end": "2007-12-29T00:00:00+00:00",
+          "filed_at": "2011-02-18T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        }
+      },
+      "data_provenance": {
+        "sec_user_agent": "MonitorSystem research@example.com",
+        "yahoo_endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/",
+        "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
+      },
+      "model_id": "equity-v2",
+      "model_score": 46.14,
+      "category_coverage": {
+        "valuation": 0,
+        "quality": 4,
+        "growth": 0,
+        "momentum": 3,
+        "risk": 2
+      },
+      "data_completeness": 0.5,
+      "is_actionable": false,
+      "required_evidence_met": false,
+      "is_stale": false,
+      "missing_metrics": [
+        "valuation",
+        "growth"
+      ],
+      "unsupported_fields": [],
+      "metrics_as_of": "2026-12-20T06:14:10.047708+00:00",
+      "data_freshness_days": 0,
+      "eligibility_reasons": {
+        "is_actionable": false,
+        "required_evidence_met": false,
+        "is_stale": false,
+        "missing_metrics": [
+          "valuation",
+          "growth"
+        ],
+        "data_completeness": 0.5,
+        "note": "actionable requires evidence_met AND not stale"
+      },
+      "snapshot_persisted_id": 4
+    },
+    {
+      "symbol": "MSFT",
+      "asset_kind": "stock",
+      "resolved_provider": "Yahoo Finance",
+      "cik": "0000789019",
+      "snapshot_id": 6,
+      "historical_observation_count": 251,
+      "latest_market_data_timestamp": "2026-12-18T14:30:00",
+      "retrieved_fundamentals": {
+        "Revenues": {
+          "value": 13762000000.0,
+          "unit": "USD",
+          "period_end": "2007-09-30T00:00:00+00:00",
+          "filed_at": "2010-07-30T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        },
+        "NetIncomeLoss": {
+          "value": 4289000000.0,
+          "unit": "USD",
+          "period_end": "2007-09-30T00:00:00+00:00",
+          "filed_at": "2010-07-30T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        },
+        "Assets": {
+          "value": 77888000000.0,
+          "unit": "USD",
+          "period_end": "2009-06-30T00:00:00+00:00",
+          "filed_at": "2009-10-23T00:00:00+00:00",
+          "form": "10-Q",
+          "fiscal_year": 2010,
+          "fiscal_period": "Q1",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        },
+        "StockholdersEquity": {
+          "value": 36286000000.0,
+          "unit": "USD",
+          "period_end": "2008-06-30T00:00:00+00:00",
+          "filed_at": "2010-07-30T00:00:00+00:00",
+          "form": "10-K",
+          "fiscal_year": 2010,
+          "fiscal_period": "FY",
+          "source_url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1193125&type=10-&dateb=&owner=include&count=40"
+        }
+      },
+      "data_provenance": {
+        "sec_user_agent": "MonitorSystem research@example.com",
+        "yahoo_endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/",
+        "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
+      },
+      "model_id": "equity-v2",
+      "model_score": 62.95,
+      "category_coverage": {
+        "valuation": 0,
+        "quality": 2,
+        "growth": 0,
+        "momentum": 3,
+        "risk": 2
+      },
+      "data_completeness": 0.3889,
+      "is_actionable": false,
+      "required_evidence_met": false,
+      "is_stale": false,
+      "missing_metrics": [
+        "valuation",
+        "growth"
+      ],
+      "unsupported_fields": [],
+      "metrics_as_of": "2026-12-20T06:14:11.507530+00:00",
+      "data_freshness_days": 0,
+      "eligibility_reasons": {
+        "is_actionable": false,
+        "required_evidence_met": false,
+        "is_stale": false,
+        "missing_metrics": [
+          "valuation",
+          "growth"
+        ],
+        "data_completeness": 0.3889,
+        "note": "actionable requires evidence_met AND not stale"
+      },
+      "snapshot_persisted_id": 6
+    },
+    {
+      "symbol": "SPY",
+      "asset_kind": "etf",
+      "resolved_provider": "Yahoo Finance",
+      "null": "0000884394",
+      "snapshot_id": 8,
+      "historical_observation_count": 251,
+      "latest_market_data_timestamp": "2026-12-18T14:30:00",
+      "retrieved_fundamentals": {},
+      "data_provenance": {
+        "sec_user_agent": "MonitorSystem research@example.com",
+        "yahoo_endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/",
+        "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
+      },
+      "model_id": "etf-v2",
+      "model_score": 40.0,
+      "category_coverage": {
+        "valuation": 0,
+        "quality": 0,
+        "momentum": 2,
+        "risk": 1
+      },
+      "data_completeness": 0.5,
+      "is_actionable": false,
+      "required_evidence_met": false,
+      "is_stale": false,
+      "missing_metrics": [
+        "valuation",
+        "quality"
+      ],
+      "unsupported_fields": [
+        "growth"
+      ],
+      "metrics_as_of": "2026-12-20T06:14:13.041921+00:00",
+      "data_freshness_days": 0,
+      "eligibility_reasons": {
+        "is_actionable": false,
+        "required_evidence_met": false,
+        "is_stale": false,
+        "missing_metrics": [
+          "valuation",
+          "quality"
+        ],
+        "data_completeness": 0.5,
+        "note": "actionable requires evidence_met AND not stale"
+      },
+      "snapshot_persisted_id": 8
+    },
+    {
+      "symbol": "COIN:bitcoin",
+      "asset_kind": "crypto",
+      "resolved_provider": "CoinGecko + Yahoo",
+      "snapshot_id": 10,
+      "historical_observation_count": 92,
+      "latest_market_data_timestamp": "2026-12-17T00:00:00",
+      "retrieved_fundamentals": {},
+      "data_provenance": {
+        "sec_user_agent": "MonitorSystem research@example.com",
+        "yahoo_endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/",
+        "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
+      },
+      "model_id": "crypto-v2",
+      "model_score": 45.33,
+      "category_coverage": {
+        "valuation": 1,
+        "quality": 0,
+        "growth": 0,
+        "momentum": 1,
+        "risk": 2
+      },
+      "data_completeness": 0.5714,
+      "is_actionable": true,
+      "required_evidence_met": true,
+      "is_stale": false,
+      "missing_metrics": [
+        "quality"
+      ],
+      "unsupported_fields": [],
+      "metrics_as_of": "2026-12-20T06:12:46+00:00",
+      "data_freshness_days": 0,
+      "eligibility_reasons": {
+        "is_actionable": true,
+        "required_evidence_met": true,
+        "is_stale": false,
+        "missing_metrics": [
+          "quality"
+        ],
+        "data_completeness": 0.5714,
+        "note": "actionable requires evidence_met AND not stale"
+      },
+      "snapshot_persisted_id": 10
+    },
+    {
+      "symbol": "COIN:ethereum",
+      "asset_kind": "crypto",
+      "resolved_provider": "CoinGecko + Yahoo",
+      "snapshot_id": 12,
+      "historical_observation_count": 92,
+      "latest_market_data_timestamp": "2026-12-17T00:00:00",
+      "retrieved_fundamentals": {},
+      "data_provenance": {
+        "sec_user_agent": "MonitorSystem research@example.com",
+        "yahoo_endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/",
+        "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
+      },
+      "model_id": "crypto-v2",
+      "model_score": 45.33,
+      "category_coverage": {
+        "valuation": 1,
+        "quality": 0,
+        "growth": 1,
+        "momentum": 1,
+        "risk": 2
+      },
+      "data_completeness": 0.7143,
+      "is_actionable": true,
+      "required_evidence_met": true,
+      "is_stale": false,
+      "missing_metrics": [
+        "quality"
+      ],
+      "unsupported_fields": [],
+      "metrics_as_of": "2026-12-20T06:12:46+00:00",
+      "data_freshness_days": 0,
+      "eligibility_reasons": {
+        "is_actionable": true,
+        "required_evidence_met": true,
+        "is_stale": false,
+        "missing_metrics": [
+          "quality"
+        ],
+        "data_completeness": 0.7143,
+        "note": "actionable requires evidence_met AND not stale"
+      },
+      "snapshot_persisted_id": 12
+    }
+  ],
+  "dashboard_retrieval": [
+    {
+      "kind": "stock",
+      "model_id": "equity-v2",
+      "count": 3,
+      "symbols": [
+        "MSFT",
+        "NVDA",
+        "AMD"
+      ]
+    },
+    {
+      "kind": "etf",
+      "model_id": "etf-v2",
+      "count": 1,
+      "symbols": [
+        "SPY"
+      ]
+    },
+    {
+      "kind": "crypto",
+      "model_id": "crypto-v2",
+      "count": 2,
+      "symbols": [
+        "COIN:ETHEREUM",
+        "COIN:BITCOIN"
+      ]
+    }
+  ],
+  "captured_at": "2026-12-20T06:14:15.636864+00:00"
+}

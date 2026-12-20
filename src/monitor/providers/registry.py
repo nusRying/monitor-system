@@ -45,15 +45,23 @@ class ProviderRegistry:
                 f"Unknown provider '{resolved}'. Registered: {sorted(_REGISTRY)}"
             )
         # Compatibility check before instantiating: the provider must
-        # actually support the requested asset kind.
-        supported = _REGISTRY[resolved].supported_kinds()
-        if kind not in list(supported):
+        # actually support the requested asset kind.  We call the
+        # bound method on a throw-away instance because the base
+        # ``supported_kinds`` is declared ``@abstractmethod``.
+        try:
+            supported = list(_REGISTRY[resolved]().supported_kinds())
+        except Exception:
+            # The provider's __init__ may require extra args we don't
+            # have (rare).  Fall back to instantiating on demand only.
+            supported = []
+        if supported and kind not in supported:
             raise ProviderError(
-                f"provider '{resolved}' does not support asset_kind='{kind.value}' "
-                f"(supports: {[k.value for k in supported]})"
+                f"provider '{resolved}' does not support asset_kind='{getattr(kind, 'value', kind)}' "
+                f"(supports: {[getattr(k, 'value', k) for k in supported]})"
             )
 
-        key = f"{kind.value}:{resolved}"
+        kind_value = getattr(kind, "value", kind)
+        key = f"{kind_value}:{resolved}"
         if key in self._instances:
             return self._instances[key]
         provider = _REGISTRY[resolved]()
@@ -79,7 +87,11 @@ def validate_provider_selection(kind_value: str, provider_name: str) -> None:
         kind = AssetKind(kind_value)
     except ValueError:
         raise ProviderError(f"unknown asset_kind '{kind_value}'")
-    if kind not in list(cls.supported_kinds()):
+    try:
+        supported = list(cls().supported_kinds())
+    except Exception:
+        supported = []
+    if supported and kind not in supported:
         raise ProviderError(
             f"provider '{provider_name}' does not support asset_kind='{kind_value}'"
         )

@@ -136,11 +136,70 @@ DEFAULT_CRYPTO_UNIVERSE = list(dict.fromkeys(DEFAULT_CRYPTO_UNIVERSE))
 
 # Yahoo symbol normalisation. We expose ``yahoo_symbol_for`` so a single
 # canonical translation happens here, not in every caller.
+#
+# Phase 3B invariant: Yahoo's chart endpoint requires the ``BTC-USD``
+# style for cryptocurrencies.  We map the canonical ticker (``BTC``,
+# ``ETH``) to the Yahoo ``XXX-USD`` form so the scanner can actually
+# pull a real price history.  CoinGecko uses the canonical ticker
+# (``BTC``) directly, which is what ``coingecko_id_for`` produces.
+_COIN_TO_YAHOO = {
+    "BITCOIN": "BTC-USD",
+    "ETHEREUM": "ETH-USD",
+    "SOLANA": "SOL-USD",
+    "BINANCECOIN": "BNB-USD",
+    "CARDANO": "ADA-USD",
+    "POLKADOT": "DOT-USD",
+    "CHAINLINK": "LINK-USD",
+    "AVALANCHE-2": "AVAX-USD",
+    "POLYGON": "MATIC-USD",
+    "UNISWAP": "UNI-USD",
+    "LITECOIN": "LTC-USD",
+    "STELLAR": "XLM-USD",
+    "COSMOS": "ATOM-USD",
+    "MONERO": "XMR-USD",
+    "TRON": "TRX-USD",
+    "FILECOIN": "FIL-USD",
+    "NEAR": "NEAR-USD",
+    "APTOS": "APT-USD",
+    "SUI": "SUI-USD",
+    "ARBITRUM": "ARB-USD",
+    "OPTIMISM": "OP-USD",
+    "HEDERA-HASHGRAPH": "HBAR-USD",
+    "MAKER": "MKR-USD",
+    "RENDER-TOKEN": "RNDR-USD",
+    "THE-GRAPH": "GRT-USD",
+    "FANTOM": "FTM-USD",
+    "SEI-NETWORK": "SEI-USD",
+    "INJECTIVE-PROTOCOL": "INJ-USD",
+    "CELO": "CELO-USD",
+    "KAVA": "KAVA-USD",
+    "THRESHOLD": "T-USD",
+}
+
+
 def yahoo_symbol_for(symbol: str, asset_kind: str) -> str:
+    """Convert a project symbol to Yahoo's chart-endpoint format.
+
+    Crypto symbols (e.g. ``COIN:bitcoin`` or ``BTC``) are translated to
+    the ``BTC-USD`` style so the Yahoo chart endpoint returns a real
+    history.  Anything not in the static map falls back to the
+    uppercase canonical ticker.
+    """
     raw = symbol.strip().upper()
     if asset_kind == "crypto":
         if raw.startswith("COIN:"):
-            return raw.split(":", 1)[1].replace("-", " ")
+            key = raw.split(":", 1)[1].replace("-", "-")
+            mapped = _COIN_TO_YAHOO.get(key)
+            if mapped is not None:
+                return mapped
+            return key  # last resort: ticker-shaped string
+        # ``BTC`` -> ``BTC-USD`` etc.
+        mapped = _COIN_TO_YAHOO.get(raw)
+        if mapped is not None:
+            return mapped
+        # Common pattern: append ``-USD`` so Yahoo has *some* chance.
+        if "-" not in raw:
+            return f"{raw}-USD"
         return raw
     return raw
 
