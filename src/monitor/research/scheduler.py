@@ -509,11 +509,22 @@ def _execute_scheduled_job(
         return False
 
 
-def _claim_and_run(kind: str, when: datetime) -> Optional[int]:
+def _claim_and_run(
+    kind: str,
+    when: datetime,
+    owner_id: Optional[str] = None,
+    lease_seconds: int = 600,
+) -> Optional[int]:
     """Claim the (kind, label) slot and execute the job if successful.
 
     Returns the job id when a fresh run was performed, ``None`` if
     the slot was already taken by another instance (i.e. a duplicate).
+
+    Phase 4A: ``owner_id`` stamps the row with an expiring ownership
+    lease (``lease_expires_at = now + lease_seconds``).  A second
+    scheduler process that starts mid-run leaves the running row
+    alone (its lease is still alive) and only recovers jobs whose
+    leases have expired.
     """
     label = _period_label(kind, when)
     scheduled_for = when.replace(microsecond=0)
@@ -521,6 +532,8 @@ def _claim_and_run(kind: str, when: datetime) -> Optional[int]:
         period_kind=kind,
         period_label=label,
         scheduled_for=scheduled_for,
+        owner_id=owner_id,
+        lease_seconds=lease_seconds,
     )
     if job_id is None:
         LOG.info(
@@ -530,13 +543,27 @@ def _claim_and_run(kind: str, when: datetime) -> Optional[int]:
         )
         return None
     LOG.info(
-        "research.scheduler.claim.ok kind=%s label=%s job_id=%s",
+        "research.scheduler.claim.ok kind=%s label=%s job_id=%s owner=%s",
         kind,
         label,
         job_id,
+        owner_id,
     )
     _execute_scheduled_job(kind=kind, when=when, job_id=job_id)
     return job_id
+
+
+def _scheduler_instance_id() -> str:
+    """Stable identifier for the current scheduler instance.
+
+    Combines hostname + PID + thread-id so two processes cannot
+    share an id.
+    """
+    import os
+    import socket
+    import threading
+
+    return f"{socket.gethostname()}-{os.getpid()}-{threading.get_ident()}"
 
 
 # ---------------------------------------------------------------------------
@@ -565,16 +592,28 @@ class ResearchScheduler:
         self._lock = threading.Lock()
         self._last_daily_at: Optional[datetime] = None
         self._last_weekly_at: Optional[datetime] = None
+        # Phase 4A: stable identifier for this scheduler instance.
+        # Used to stamp ``scheduler_jobs.owner_id`` so
+        # ``recover_interrupted_scheduler_jobs`` can distinguish
+        # "running on a healthy worker" from "running on a crashed
+        # worker" without yanking the row out from under the
+        # healthy worker.
+        self._owner_id = _scheduler_instance_id()
 
     def start(self) -> bool:
         """Spawn the background thread. Returns False if already running."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            # Phase 3B: recover any job that was 'running' when the
-            # previous worker died.  Without this, the row stays in
-            # 'running' forever and the cron never re-runs it.
-            recovered = db.recover_interrupted_scheduler_jobs()
+            # Phase 4A: pass ``claimed_by`` so the recovery routine
+            # does NOT yank a row that another healthy worker still
+            # owns.  A row whose ``lease_expires_at`` is in the
+            # future AND whose ``owner_id`` matches ours is left
+            # alone; only rows whose lease has expired are
+            # recovered.
+            recovered = db.recover_interrupted_scheduler_jobs(
+                claimed_by=self._owner_id,
+            )
             if recovered:
                 LOG.info(
                     "research.scheduler.recovered_interrupted count=%d",
@@ -583,11 +622,13 @@ class ResearchScheduler:
             self._stop.clear()
             self._thread = threading.Thread(
                 target=self._run_forever,
-                name="ResearchScheduler",
+                name=f"ResearchScheduler-{self._owner_id}",
                 daemon=True,
             )
             self._thread.start()
-            LOG.info("research.scheduler.started")
+            LOG.info(
+                "research.scheduler.started owner=%s", self._owner_id
+            )
             return True
 
     def stop(self, timeout: float = 5.0) -> bool:
@@ -625,7 +666,9 @@ class ResearchScheduler:
         results = {"daily": 0, "weekly": 0, "daily_job_id": None, "weekly_job_id": None}
         if daily:
             try:
-                job_id = _claim_and_run("daily", now)
+                job_id = _claim_and_run(
+                    "daily", now, owner_id=self._owner_id
+                )
                 if job_id is not None:
                     results["daily"] = 1
                     results["daily_job_id"] = job_id
@@ -633,7 +676,9 @@ class ResearchScheduler:
                 LOG.warning("research.scheduler.daily_failed err=%s", exc)
         if weekly:
             try:
-                job_id = _claim_and_run("weekly", now)
+                job_id = _claim_and_run(
+                    "weekly", now, owner_id=self._owner_id
+                )
                 if job_id is not None:
                     results["weekly"] = 1
                     results["weekly_job_id"] = job_id
@@ -649,7 +694,13 @@ class ResearchScheduler:
 
     def _process_pending_jobs(self) -> None:
         """Catch-up loop: run every ``pending`` / ``recovered`` job
-        whose ``scheduled_for`` is due."""
+        whose ``scheduled_for`` is due.
+
+        Phase 4A: only re-claim jobs that are NOT still owned by a
+        healthy worker.  We pass ``owner_id`` so the claim helper
+        marks the row with our owner_id; the unique constraint on
+        ``(period_kind, period_label)`` makes a true race safe.
+        """
         now = _now_utc()
         for job in db.list_pending_scheduler_jobs(now=now, limit=20):
             LOG.info(
@@ -681,10 +732,10 @@ class ResearchScheduler:
         while not self._stop.is_set():
             now = _now_utc()
             if now >= next_daily:
-                _claim_and_run("daily", now)
+                _claim_and_run("daily", now, owner_id=self._owner_id)
                 next_daily = _next_daily_run(now, daily_hour)
             if now >= next_weekly:
-                _claim_and_run("weekly", now)
+                _claim_and_run("weekly", now, owner_id=self._owner_id)
                 next_weekly = _next_weekly_run(now, weekly_day, weekly_hour)
             # Catch up on recovered / pending jobs at most every minute.
             if (now - last_flush).total_seconds() >= 30:

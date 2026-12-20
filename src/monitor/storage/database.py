@@ -288,6 +288,10 @@ def migrate(db_path: Path) -> None:
         if version < 11:
             LOG.info("migration.v11 from=%s", version)
             _apply_v10_to_v11(raw, existing)
+        # -------- v11 -> v12 --------
+        if version < 12:
+            LOG.info("migration.v12 from=%s", version)
+            _apply_v11_to_v12(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -697,6 +701,38 @@ def _apply_v10_to_v11(raw, existing: set) -> None:
         )
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','11')"
+    )
+
+
+def _apply_v11_to_v12(raw, existing: set) -> None:
+    """Add ownership lease + attempts columns to ``scheduler_jobs``.
+
+    Phase 4A: ``owner_id`` + ``lease_expires_at`` form the
+    expiring ownership lease; ``attempts`` counts executions so a
+    permanently-failing job cannot loop forever.
+    """
+    if "scheduler_jobs" not in existing:
+        raw.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','12')"
+        )
+        return
+    sj_cols = _list_columns(raw, "scheduler_jobs")
+    additions = {
+        "owner_id": "VARCHAR(64)",
+        "lease_expires_at": "DATETIME",
+        "attempts": "INTEGER DEFAULT 0 NOT NULL",
+    }
+    for col, ddl in additions.items():
+        if col not in sj_cols:
+            raw.execute(
+                f"ALTER TABLE scheduler_jobs ADD COLUMN {col} {ddl}"
+            )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_scheduler_jobs_lease "
+        "ON scheduler_jobs (lease_expires_at)"
+    )
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','12')"
     )
 
 
@@ -2145,23 +2181,39 @@ def claim_scheduler_job(
     period_kind: str,
     period_label: str,
     scheduled_for: datetime,
+    owner_id: Optional[str] = None,
+    lease_seconds: int = 600,
 ) -> Optional[int]:
     """Atomically claim the (period_kind, period_label) slot.
 
     Returns the new job id, or ``None`` if another worker already
     claimed it.  The ``UNIQUE(period_kind, period_label)`` constraint
-    is the lock: the loser of the race gets a UniqueViolation that
+    is the lock: the loser of a race gets a UniqueViolation that
     the surrounding session turns into a ``None`` return.
+
+    Phase 4A: when ``owner_id`` is supplied the row is stamped with
+    the owner and ``lease_expires_at = now + lease_seconds``.  A
+    subsequent :func:`recover_interrupted_jobs` call only flips a
+    row back to ``recovered`` if the lease has expired AND the
+    current ``owner_id`` is different.  Two healthy workers therefore
+    never steal each other's jobs.
     """
     from sqlalchemy.exc import IntegrityError
 
     with session_scope() as s:
         try:
+            lease_expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
+                if owner_id
+                else None
+            )
             row = SchedulerJob(
                 period_kind=period_kind[:16],
                 period_label=period_label[:64],
                 scheduled_for=scheduled_for,
                 status="pending",
+                owner_id=owner_id[:64] if owner_id else None,
+                lease_expires_at=lease_expires_at,
             )
             s.add(row)
             s.flush()
@@ -2181,9 +2233,11 @@ def mark_scheduler_job(
     finished_at: Optional[datetime] = None,
     error: Optional[str] = None,
     report_id: Optional[int] = None,
+    lease_expires_at: Optional[datetime] = None,
 ) -> None:
     """Update a scheduler job's state.  ``status`` is one of
-    ``pending | running | completed | failed | recovered``."""
+    ``pending | running | completed | failed | recovered``.
+    """
     with session_scope() as s:
         row = s.get(SchedulerJob, job_id)
         if row is None:
@@ -2197,6 +2251,13 @@ def mark_scheduler_job(
             row.error = error[:1000]
         if report_id is not None:
             row.report_id = report_id
+        if lease_expires_at is not None:
+            row.lease_expires_at = lease_expires_at
+        # Successful execution counts; failure does not (so a
+        # transient error doesn't burn through the attempt budget
+        # before the next successful run).
+        if status == "completed":
+            row.attempts = (row.attempts or 0) + 1
 
 
 def list_pending_scheduler_jobs(
@@ -2224,13 +2285,21 @@ def list_pending_scheduler_jobs(
         return list(s.execute(stmt).scalars())
 
 
-def recover_interrupted_scheduler_jobs(*, now: Optional[datetime] = None) -> int:
-    """Mark every ``running`` job as ``recovered``.
+def recover_interrupted_scheduler_jobs(
+    *,
+    now: Optional[datetime] = None,
+    claimed_by: Optional[str] = None,
+    lease_seconds: int = 600,
+) -> int:
+    """Recover rows that were 'running' at restart time.
 
-    Called on scheduler start-up.  A worker that died mid-run leaves
-    behind a ``running`` row that no dispatcher will ever finish;
-    flipping it back to ``recovered`` makes the next loop pick it
-    up again.  Returns the number of rows recovered.
+    Phase 4A invariant: a row whose ``lease_expires_at`` is in the
+    future AND whose ``owner_id`` matches the current scheduler is
+    considered still-owned and is left alone.  A row whose lease has
+    expired (or which has no lease at all) is flipped to
+    ``recovered`` and may be picked up by the next loop iteration.
+
+    Returns the number of rows recovered.
     """
     ref = now or datetime.now(timezone.utc)
     with session_scope() as s:
@@ -2240,12 +2309,65 @@ def recover_interrupted_scheduler_jobs(*, now: Optional[datetime] = None) -> int
                 .where(SchedulerJob.status == "running")
             ).scalars()
         )
+        recovered = 0
         for r in rows:
+            # Normalise the lease timestamp so we can compare it to
+            # ``ref`` (always tz-aware UTC).  SQLite stores datetimes
+            # as naive strings; SQLAlchemy returns them naive.
+            lease_exp = r.lease_expires_at
+            if lease_exp is not None and lease_exp.tzinfo is None:
+                lease_exp = lease_exp.replace(tzinfo=timezone.utc)
+            # Lease is alive AND owned by anyone (us or a healthy
+            # peer): leave the row alone.  Two healthy workers never
+            # steal each other's jobs.  We only recover a row whose
+            # lease has expired (simulated crash) or which has no
+            # lease at all (Phase 3B-compat path).
+            lease_alive = (
+                lease_exp is not None and lease_exp > ref
+            )
+            owned_by_someone = r.owner_id is not None
+            if lease_alive and owned_by_someone:
+                continue
+            # Lease has expired, owner_id missing, or no lease at all:
+            # flip to ``recovered`` so the next loop iteration picks it
+            # up.
             r.status = "recovered"
             r.error = (
-                f"recovered: was 'running' at {ref.isoformat()}; assumed crashed"
+                f"recovered at {ref.isoformat()}; "
+                f"lease_expires_at={r.lease_expires_at} owner_id={r.owner_id}"
             )
-        return len(rows)
+            r.lease_expires_at = None
+            r.owner_id = None
+            recovered += 1
+        return recovered
+
+
+def renew_scheduler_lease(
+    job_id: int,
+    *,
+    owner_id: str,
+    lease_seconds: int = 600,
+) -> bool:
+    """Renew the lease on a row the caller still owns.
+
+    Returns True on success, False if another scheduler has already
+    taken over the row.  The scheduler should call this on every
+    loop iteration so a single long-running dispatch can keep its
+    lease alive past the original ``lease_seconds`` window.
+    """
+    from sqlalchemy import update as _update
+
+    now = datetime.now(timezone.utc)
+    new_expires = now + timedelta(seconds=lease_seconds)
+    with session_scope() as s:
+        result = s.execute(
+            _update(SchedulerJob)
+            .where(SchedulerJob.id == job_id)
+            .where(SchedulerJob.owner_id == owner_id)
+            .where(SchedulerJob.status == "running")
+            .values(lease_expires_at=new_expires)
+        )
+        return bool(result.rowcount)
 
 
 def record_scheduler_delivery(

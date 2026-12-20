@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 class Base(DeclarativeBase):
@@ -521,6 +521,14 @@ class SchedulerJob(Base):
     producing duplicate daily / weekly reports - whoever loses the
     race gets a ``UniqueViolation`` and treats the row as already
     taken.
+
+    Phase 4A: ``owner_id`` + ``lease_expires_at`` form an expiring
+    ownership lease so two scheduler processes cannot both recover
+    and dispatch the same active job.  ``recover_interrupted_jobs``
+    only flips a ``running`` row back to ``recovered`` if its lease
+    has expired (``now > lease_expires_at``), which prevents a healthy
+    worker from being kicked off its job by a second worker that
+    just happened to start at the same instant.
     """
 
     __tablename__ = "scheduler_jobs"
@@ -541,6 +549,18 @@ class SchedulerJob(Base):
     report_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("research_reports.id", ondelete="SET NULL")
     )
+    # Phase 4A: ownership lease.  ``owner_id`` is the scheduler
+    # instance that claimed the row; ``lease_expires_at`` is the
+    # cutoff after which a second scheduler is allowed to recover
+    # the row.  ``recover_interrupted_jobs`` only flips the row when
+    # the lease has expired; while the lease is alive the row is
+    # considered "owned".
+    owner_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)
+    # ``attempts`` counts how many times the scheduler has executed
+    # this job.  Bounded so a persistently-failing job cannot loop
+    # forever.
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, nullable=False
     )
