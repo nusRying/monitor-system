@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import create_engine, event, select, text
+from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -1633,28 +1633,60 @@ def record_research_snapshot(
     return snap
 
 
-def latest_research_snapshot(symbol: str, *, model_id: str) -> Optional["ResearchSnapshot"]:
-    """Return the most-recent ``is_complete`` (actionable) snapshot for
-    ``symbol`` under ``model_id``. Returns the latest row regardless of
-    ``is_actionable`` if no actionable one exists, so callers can
-    diagnose the gap.
+def _recompute_freshness(snapshot, now: Optional[datetime] = None) -> "ResearchSnapshot":
+    """Recompute ``is_stale`` on a snapshot row using its stored
+    ``metrics_as_of`` and the supplied ``now``.
+
+    Phase 3B invariant: freshness is computed from the *source*
+    timestamp, not the ``captured_at`` clock.  A snapshot whose
+    ``metrics_as_of`` is older than the mandatory staleness threshold
+    must report ``is_stale=True`` even if the row was written moments
+    ago (e.g. back-fill from a delayed upstream).
+
+    The mutation is in-place on the SQLAlchemy row.
+    """
+    if snapshot is None:
+        return snapshot
+    if snapshot.metrics_as_of is None:
+        snapshot.is_stale = True
+        return snapshot
+    # Phase 3B freshness: 540 days for fundamentals (mirrors
+    # EQUITY_MANDATORY['max_stale_days_fundamentals']).  This is the
+    # safe upper bound; per-asset-class values are passed in by the
+    # ranking helpers when they need finer control.
+    ref = now or datetime.now(timezone.utc)
+    as_of = snapshot.metrics_as_of
+    if as_of.tzinfo is None:
+        as_of = as_of.replace(tzinfo=timezone.utc)
+    age_days = (ref - as_of).total_seconds() / 86400.0
+    snapshot.is_stale = age_days > 540
+    snapshot.data_freshness_days = max(0, int(age_days))
+    return snapshot
+
+
+def latest_research_snapshot(
+    symbol: str,
+    *,
+    model_id: str,
+    now: Optional[datetime] = None,
+    require_actionable: bool = False,
+) -> Optional["ResearchSnapshot"]:
+    """Return the **most-recent** snapshot for ``symbol`` under ``model_id``.
+
+    Phase 3B invariant: we ALWAYS return the row with the latest
+    ``captured_at`` and recompute freshness on read.  We do **not**
+    fall back from the latest row to an older actionable row, even
+    when the latest snapshot is stale or ineligible.  The caller can
+    inspect ``is_stale`` / ``is_actionable`` to decide what to render.
+
+    Pass ``require_actionable=True`` to apply the actionability /
+    freshness filter; this is used by the dashboard's "show me the
+    fresh actionable row" view but it never silently rewinds the
+    underlying "latest" pointer.
     """
     sym = symbol.upper()
     with session_scope() as s:
-        snap = s.execute(
-            select(ResearchSnapshot)
-            .where(
-                ResearchSnapshot.symbol == sym,
-                ResearchSnapshot.model_id == model_id,
-                ResearchSnapshot.is_actionable.is_(True),
-            )
-            .order_by(ResearchSnapshot.captured_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-        if snap is not None:
-            return snap
-        # Fallback to the most recent even if it failed the gate.
-        return s.execute(
+        latest = s.execute(
             select(ResearchSnapshot)
             .where(
                 ResearchSnapshot.symbol == sym,
@@ -1663,6 +1695,12 @@ def latest_research_snapshot(symbol: str, *, model_id: str) -> Optional["Researc
             .order_by(ResearchSnapshot.captured_at.desc())
             .limit(1)
         ).scalar_one_or_none()
+        if latest is None:
+            return None
+        latest = _recompute_freshness(latest, now=now)
+        if require_actionable and (latest.is_stale or not latest.is_actionable):
+            return None
+        return latest
 
 
 def top_research_snapshots(
@@ -1672,18 +1710,51 @@ def top_research_snapshots(
     actionable_only: bool = True,
     exclude_stale: bool = True,
     limit: int = 25,
+    now: Optional[datetime] = None,
 ) -> List["ResearchSnapshot"]:
     """Return the highest-scoring snapshots.
 
-    By default we restrict to actionable, non-stale snapshots so the
-    opportunity table shows only candidates with sufficient evidence.
-    Pass ``actionable_only=False`` to inspect the raw scoring table.
+    Phase 3B invariants:
+
+    - **Per-(symbol, model_id) most-recent first.**  We pick the
+      *latest* snapshot per (symbol, model_id) BEFORE applying any
+      actionability / freshness filter.  A stale latest snapshot is
+      still returned (with ``is_stale=True``) when
+      ``exclude_stale=False``; we never silently swap it for an older
+      actionable row.
+    - **Freshness is recomputed on read.**  Every row's ``is_stale``
+      and ``data_freshness_days`` are recomputed from the stored
+      ``metrics_as_of`` and ``now``.
+    - **Ranking order is by ``overall_score`` DESC** among the
+      pre-filtered "latest per symbol" set, with secondary ordering
+      on ``captured_at`` DESC for stable ties.
     """
     with session_scope() as s:
+        latest_per_symbol_subq = (
+            select(
+                ResearchSnapshot.symbol,
+                ResearchSnapshot.model_id,
+                func.max(ResearchSnapshot.captured_at).label("latest_captured_at"),
+            )
+            .where(ResearchSnapshot.model_id == model_id)
+            .group_by(ResearchSnapshot.symbol, ResearchSnapshot.model_id)
+            .subquery()
+        )
         stmt = (
             select(ResearchSnapshot)
-            .where(ResearchSnapshot.model_id == model_id)
-            .order_by(ResearchSnapshot.overall_score.desc())
+            .join(
+                latest_per_symbol_subq,
+                (ResearchSnapshot.symbol == latest_per_symbol_subq.c.symbol)
+                & (ResearchSnapshot.model_id == latest_per_symbol_subq.c.model_id)
+                & (
+                    ResearchSnapshot.captured_at
+                    == latest_per_symbol_subq.c.latest_captured_at
+                ),
+            )
+            .order_by(
+                ResearchSnapshot.overall_score.desc(),
+                ResearchSnapshot.captured_at.desc(),
+            )
             .limit(limit)
         )
         if asset_kind:
@@ -1692,7 +1763,10 @@ def top_research_snapshots(
             stmt = stmt.where(ResearchSnapshot.is_actionable.is_(True))
         if exclude_stale:
             stmt = stmt.where(ResearchSnapshot.is_stale.is_(False))
-        return list(s.execute(stmt).scalars())
+        rows = list(s.execute(stmt).scalars())
+    for r in rows:
+        _recompute_freshness(r, now=now)
+    return rows
 
 
 # ---------------------------------------------------------------------------
