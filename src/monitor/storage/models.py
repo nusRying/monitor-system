@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 class Base(DeclarativeBase):
@@ -497,3 +497,76 @@ class ResearchReport(Base):
     # authoritative record per-row).
     delivered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B - durable scheduler state.
+# ---------------------------------------------------------------------------
+
+
+class SchedulerJob(Base):
+    """One scheduled execution.
+
+    A row in this table represents one concrete instance of a
+    daily / weekly scheduler run.  ``status`` advances:
+
+        pending   -> running   -> completed | failed | recovered
+
+    The unique constraint on ``(period_kind, period_label)`` is
+    what prevents two concurrent scheduler instances from
+    producing duplicate daily / weekly reports - whoever loses the
+    race gets a ``UniqueViolation`` and treats the row as already
+    taken.
+    """
+
+    __tablename__ = "scheduler_jobs"
+    __table_args__ = (
+        UniqueConstraint("period_kind", "period_label", name="uq_scheduler_period"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    period_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    period_label: Mapped[str] = mapped_column(String(64), nullable=False)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    # Free-form error message when status == 'failed'.
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    # When a report was successfully generated for this run.
+    report_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("research_reports.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False
+    )
+
+
+class SchedulerDelivery(Base):
+    """One delivery attempt per (scheduler_job, destination).
+
+    Tracked independently so a saved report can be re-delivered to
+    every destination that did not succeed last time, without
+    rewriting the report or losing its history.
+    """
+
+    __tablename__ = "scheduler_deliveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id", "destination_id", name="uq_scheduler_delivery"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("scheduler_jobs.id", ondelete="CASCADE"), index=True
+    )
+    destination_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False
+    )

@@ -32,7 +32,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.engine import Engine
@@ -55,6 +55,8 @@ from monitor.storage.models import (
     ResearchReport,
     ResearchSnapshot,
     ScanError,
+    SchedulerDelivery,
+    SchedulerJob,
     SchemaMeta,
     WatchlistItem,
     WorkerHeartbeat,
@@ -278,6 +280,10 @@ def migrate(db_path: Path) -> None:
         if version < 9:
             LOG.info("migration.v9 from=%s", version)
             _apply_v8_to_v9(raw, existing)
+        # -------- v9 -> v10 --------
+        if version < 10:
+            LOG.info("migration.v10 from=%s", version)
+            _apply_v9_to_v10(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -610,6 +616,61 @@ def _apply_v8_to_v9(raw, existing: set) -> None:
     )
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','9')"
+    )
+
+
+def _apply_v9_to_v10(raw, existing: set) -> None:
+    """Add durable scheduler tables.
+
+    ``scheduler_jobs`` is the source of truth for "have we already
+    run the daily report for 2026-12-20".  The unique constraint on
+    ``(period_kind, period_label)`` is the lock that prevents two
+    concurrent scheduler instances from producing duplicate
+    reports.
+
+    ``scheduler_deliveries`` tracks one delivery attempt per
+    destination so a saved report can be re-delivered to any
+    destination that did not succeed last time.
+    """
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS scheduler_jobs ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " period_kind VARCHAR(16) NOT NULL,"
+        " period_label VARCHAR(64) NOT NULL,"
+        " scheduled_for DATETIME NOT NULL,"
+        " started_at DATETIME,"
+        " finished_at DATETIME,"
+        " status VARCHAR(16) DEFAULT 'pending' NOT NULL,"
+        " error TEXT,"
+        " report_id INTEGER,"
+        " created_at DATETIME NOT NULL,"
+        " UNIQUE(period_kind, period_label)"
+        ")"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_scheduler_jobs_status "
+        "ON scheduler_jobs (status, scheduled_for)"
+    )
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS scheduler_deliveries ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " job_id INTEGER NOT NULL,"
+        " destination_id VARCHAR(64) NOT NULL,"
+        " status VARCHAR(16) DEFAULT 'pending' NOT NULL,"
+        " attempts INTEGER DEFAULT 0 NOT NULL,"
+        " last_error TEXT,"
+        " next_attempt_at DATETIME,"
+        " delivered_at DATETIME,"
+        " created_at DATETIME NOT NULL,"
+        " UNIQUE(job_id, destination_id)"
+        ")"
+    )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_scheduler_deliveries_status "
+        "ON scheduler_deliveries (status, next_attempt_at)"
+    )
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','10')"
     )
 
 
@@ -1989,6 +2050,267 @@ def latest_reports(limit: int = 10) -> List["ResearchReport"]:
 
 
 # ---------------------------------------------------------------------------
+# Durable scheduler state
+# ---------------------------------------------------------------------------
+
+
+def claim_scheduler_job(
+    *,
+    period_kind: str,
+    period_label: str,
+    scheduled_for: datetime,
+) -> Optional[int]:
+    """Atomically claim the (period_kind, period_label) slot.
+
+    Returns the new job id, or ``None`` if another worker already
+    claimed it.  The ``UNIQUE(period_kind, period_label)`` constraint
+    is the lock: the loser of the race gets a UniqueViolation that
+    the surrounding session turns into a ``None`` return.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    with session_scope() as s:
+        try:
+            row = SchedulerJob(
+                period_kind=period_kind[:16],
+                period_label=period_label[:64],
+                scheduled_for=scheduled_for,
+                status="pending",
+            )
+            s.add(row)
+            s.flush()
+            s.refresh(row)
+            return row.id
+        except IntegrityError:
+            # The other concurrent caller already inserted the row.
+            s.rollback()
+            return None
+
+
+def mark_scheduler_job(
+    job_id: int,
+    *,
+    status: str,
+    started_at: Optional[datetime] = None,
+    finished_at: Optional[datetime] = None,
+    error: Optional[str] = None,
+    report_id: Optional[int] = None,
+) -> None:
+    """Update a scheduler job's state.  ``status`` is one of
+    ``pending | running | completed | failed | recovered``."""
+    with session_scope() as s:
+        row = s.get(SchedulerJob, job_id)
+        if row is None:
+            return
+        row.status = status[:16]
+        if started_at is not None:
+            row.started_at = started_at
+        if finished_at is not None:
+            row.finished_at = finished_at
+        if error is not None:
+            row.error = error[:1000]
+        if report_id is not None:
+            row.report_id = report_id
+
+
+def list_pending_scheduler_jobs(
+    *,
+    now: Optional[datetime] = None,
+    limit: int = 100,
+) -> List["SchedulerJob"]:
+    """Return pending jobs that are scheduled for ``now`` or earlier.
+
+    The scheduler calls this on every loop iteration and on every
+    restart; if a job was scheduled while the worker was down it is
+    caught here and executed.
+    """
+    ref = now or datetime.now(timezone.utc)
+    with session_scope() as s:
+        stmt = (
+            select(SchedulerJob)
+            .where(
+                SchedulerJob.status.in_(("pending", "recovered"))
+            )
+            .where(SchedulerJob.scheduled_for <= ref)
+            .order_by(SchedulerJob.scheduled_for)
+            .limit(limit)
+        )
+        return list(s.execute(stmt).scalars())
+
+
+def recover_interrupted_scheduler_jobs(*, now: Optional[datetime] = None) -> int:
+    """Mark every ``running`` job as ``recovered``.
+
+    Called on scheduler start-up.  A worker that died mid-run leaves
+    behind a ``running`` row that no dispatcher will ever finish;
+    flipping it back to ``recovered`` makes the next loop pick it
+    up again.  Returns the number of rows recovered.
+    """
+    ref = now or datetime.now(timezone.utc)
+    with session_scope() as s:
+        rows = list(
+            s.execute(
+                select(SchedulerJob)
+                .where(SchedulerJob.status == "running")
+            ).scalars()
+        )
+        for r in rows:
+            r.status = "recovered"
+            r.error = (
+                f"recovered: was 'running' at {ref.isoformat()}; assumed crashed"
+            )
+        return len(rows)
+
+
+def record_scheduler_delivery(
+    *,
+    job_id: int,
+    destination_id: str,
+    status: str = "pending",
+) -> int:
+    """Insert a delivery row for ``(job_id, destination_id)``.
+
+    If a row already exists with the same key its status is left
+    alone - the delivery loop is in charge of advancing it.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    with session_scope() as s:
+        try:
+            row = SchedulerDelivery(
+                job_id=job_id,
+                destination_id=destination_id[:64],
+                status=status[:16],
+            )
+            s.add(row)
+            s.flush()
+            s.refresh(row)
+            return row.id
+        except IntegrityError:
+            s.rollback()
+            existing = s.execute(
+                select(SchedulerDelivery)
+                .where(
+                    SchedulerDelivery.job_id == job_id,
+                    SchedulerDelivery.destination_id == destination_id[:64],
+                )
+            ).scalar_one_or_none()
+            return existing.id if existing is not None else 0
+
+
+def update_scheduler_delivery(
+    delivery_id: int,
+    *,
+    status: Optional[str] = None,
+    attempts: Optional[int] = None,
+    last_error: Optional[str] = None,
+    next_attempt_at: Optional[datetime] = None,
+    delivered_at: Optional[datetime] = None,
+) -> None:
+    with session_scope() as s:
+        row = s.get(SchedulerDelivery, delivery_id)
+        if row is None:
+            return
+        if status is not None:
+            row.status = status[:16]
+        if attempts is not None:
+            row.attempts = int(attempts)
+        if last_error is not None:
+            row.last_error = last_error[:1000]
+        if next_attempt_at is not None:
+            row.next_attempt_at = next_attempt_at
+        if delivered_at is not None:
+            row.delivered_at = delivered_at
+
+
+def list_pending_deliveries(
+    *,
+    now: Optional[datetime] = None,
+    limit: int = 50,
+) -> List["SchedulerDelivery"]:
+    """Return pending deliveries that are ready to retry."""
+    ref = now or datetime.now(timezone.utc)
+    with session_scope() as s:
+        stmt = (
+            select(SchedulerDelivery)
+            .where(SchedulerDelivery.status.in_(("pending", "retry")))
+            .where(
+                (SchedulerDelivery.next_attempt_at.is_(None))
+                | (SchedulerDelivery.next_attempt_at <= ref)
+            )
+            .order_by(SchedulerDelivery.created_at)
+            .limit(limit)
+        )
+        return list(s.execute(stmt).scalars())
+
+
+def list_jobs(
+    *,
+    limit: int = 50,
+    status: Optional[str] = None,
+) -> List["SchedulerJob"]:
+    with session_scope() as s:
+        stmt = select(SchedulerJob).order_by(SchedulerJob.scheduled_for.desc()).limit(limit)
+        if status:
+            stmt = stmt.where(SchedulerJob.status == status)
+        return list(s.execute(stmt).scalars())
+
+
+def scheduler_status() -> Dict:
+    """Aggregate scheduler state for the dashboard's Status tab."""
+    from sqlalchemy import func as _func
+
+    with session_scope() as s:
+        by_status = dict(
+            s.execute(
+                select(SchedulerJob.status, _func.count(SchedulerJob.id))
+                .group_by(SchedulerJob.status)
+            ).all()
+        )
+        deliveries_by_status = dict(
+            s.execute(
+                select(SchedulerDelivery.status, _func.count(SchedulerDelivery.id))
+                .group_by(SchedulerDelivery.status)
+            ).all()
+        )
+        latest_daily = s.execute(
+            select(SchedulerJob)
+            .where(SchedulerJob.period_kind == "daily")
+            .order_by(SchedulerJob.scheduled_for.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        latest_weekly = s.execute(
+            select(SchedulerJob)
+            .where(SchedulerJob.period_kind == "weekly")
+            .order_by(SchedulerJob.scheduled_for.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+    return {
+        "by_status": by_status,
+        "deliveries_by_status": deliveries_by_status,
+        "latest_daily_job": _scheduler_job_to_dict(latest_daily),
+        "latest_weekly_job": _scheduler_job_to_dict(latest_weekly),
+    }
+
+
+def _scheduler_job_to_dict(row: Optional["SchedulerJob"]) -> Optional[Dict]:
+    if row is None:
+        return None
+    return {
+        "id": row.id,
+        "period_kind": row.period_kind,
+        "period_label": row.period_label,
+        "scheduled_for": row.scheduled_for.isoformat() if row.scheduled_for else None,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "status": row.status,
+        "error": row.error,
+        "report_id": row.report_id,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Portfolio
 # ---------------------------------------------------------------------------
 
@@ -2154,6 +2476,7 @@ __all__ = [
     "add_to_watchlist",
     "alert_event_exists",
     "claim_pending_notifications",
+    "claim_scheduler_job",
     "delete_heartbeat",
     "freshness_status",
     "get_heartbeat",
@@ -2162,12 +2485,17 @@ __all__ = [
     "list_alerts",
     "list_alerts_all",
     "list_heartbeats",
+    "list_jobs",
+    "list_pending_deliveries",
+    "list_pending_scheduler_jobs",
+    "list_heartbeats",
     "list_quote_cache",
     "list_recent_notifications",
     "list_watchlist",
     "mark_quote_unavailable",
     "mark_notification_delivered",
     "mark_notification_failed",
+    "mark_scheduler_job",
     "migrate",
     "observations_for",
     "oldest_observation",
@@ -2178,8 +2506,11 @@ __all__ = [
     "record_alert_with_outbox",
     "record_price_observation",
     "record_scan_error",
+    "record_scheduler_delivery",
+    "recover_interrupted_scheduler_jobs",
     "release_outbox_lease",
     "remove_from_watchlist",
+    "scheduler_status",
     "set_alert_enabled",
     "create_alert",
     "delete_alert",
@@ -2187,6 +2518,7 @@ __all__ = [
     "update_alert_after_fire",
     "mark_alert_reset",
     "recent_alert_events",
+    "update_scheduler_delivery",
     "upsert_heartbeat",
     "upsert_position",
     "upsert_quote_cache",

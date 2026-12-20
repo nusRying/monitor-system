@@ -196,6 +196,14 @@ def _research_universe(parser: argparse._SubParsersAction) -> None:
     p.set_defaults(func=_cmd_research_universe)
 
 
+def _research_scheduler_status(parser: argparse._SubParsersAction) -> None:
+    p = parser.add_parser(
+        "research-scheduler-status",
+        help="print the durable scheduler state",
+    )
+    p.set_defaults(func=_cmd_research_scheduler_status)
+
+
 def _research_config(parser: argparse._SubParsersAction) -> None:
     p = parser.add_parser(
         "research-config",
@@ -213,7 +221,7 @@ def main(argv: List[str] | None = None) -> int:
         _alert_enable, _alert_delete, _position, _worker, _notify_test,
         _prune, _default_watchlist, _schema,
         _research_scan, _research_scheduler, _research_report,
-        _research_universe, _research_config,
+        _research_universe, _research_config, _research_scheduler_status,
     ):
         fn(sub)
     args = parser.parse_args(argv)
@@ -532,6 +540,16 @@ def _cmd_research_config(args: argparse.Namespace) -> int:
     print(f"config_path={research_config.CONFIG_PATH}")
     print(f"exists={research_config.CONFIG_PATH.exists()}")
     print(_json.dumps(cfg, indent=2, default=str))
+    return 0
+
+
+def _cmd_research_scheduler_status(args: argparse.Namespace) -> int:
+    import json as _json
+
+    from monitor.research.scheduler import ResearchScheduler
+
+    scheduler = ResearchScheduler()
+    print(_json.dumps(scheduler.status(), indent=2, default=str))
     return 0
 
 

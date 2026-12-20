@@ -920,6 +920,14 @@ def _register_routes(app: FastAPI) -> None:
         results = scheduler.run_once_now(daily=run_daily, weekly=run_weekly)
         return {"ok": True, "results": results}
 
+    @app.get("/api/research/scheduler/status")
+    def scheduler_status(_: None = Depends(_require_auth)):
+        """Live scheduler state for the dashboard."""
+        from monitor.research.scheduler import ResearchScheduler
+
+        scheduler = ResearchScheduler()
+        return scheduler.status()
+
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -1,38 +1,46 @@
-"""Persistent research scheduler (Phase 3B).
+"""Durable research scheduler (Phase 3B corrections).
 
 This module owns the long-lived background loop that:
 
 1. Re-scans each configured universe on a daily / weekly cadence.
 2. Persists the resulting :class:`ResearchSnapshot` rows.
 3. Builds and persists a daily and weekly Markdown report.
-4. Pushes the most recent report through the existing
-   :class:`monitor.notifications.dispatcher.NotificationDispatcher` so
-   the Telegram channel (and any other configured destination) sees a
-   readable brief every morning.
+4. Pushes the report through the existing durable
+   :class:`monitor.notifications.dispatcher.NotificationDispatcher`
+   for each configured destination.
 
-The scheduler is intentionally simple:
+Phase 3B invariants:
 
-- A single background thread runs ``_run_forever``.
-- ``stop()`` flips an event flag; ``join()`` waits for the thread to
-  exit before returning.
-- Cron-style timing is computed from
-  :mod:`monitor.research.config` ``schedule`` section.  Daily and
-  weekly triggers share the same minute so they don't fight for the
-  SQLite lock.
-- The scheduler also exposes a synchronous :func:`run_once_now` entry
-  point so the operator can trigger an ad-hoc scan from the CLI
-  (``monitor-cli research-scheduler --once``).
-- Idempotency: the daily / weekly triggers refuse to re-run for the
-  same period; we dedupe by the report's ``period_label`` so a
-  restart-after-crash never duplicates a delivery.
-
-The scheduler *never* imports from ``monitor.dashboard`` /
-``monitor.cli``; it only depends on :mod:`monitor.research`,
-:mod:`monitor.storage`, and :mod:`monitor.notifications`.
+- **Every scheduled run is durable.**  We call
+  :func:`monitor.storage.database.claim_scheduler_job` BEFORE any
+  work begins.  The unique constraint on ``(period_kind,
+  period_label)`` is the lock that prevents two concurrent
+  scheduler instances from producing duplicate reports; the loser
+  of the race gets ``None`` and treats the slot as already taken.
+- **Restart-after-crash recovery.**  On every scheduler start we
+  call :func:`monitor.storage.database.recover_interrupted_scheduler_jobs`
+  which flips any row in ``status='running'`` back to ``recovered``
+  so the next loop iteration picks it up.  A scheduler instance
+  that died mid-run can never leave an orphaned job behind.
+- **Per-destination delivery tracking.**  Each (job, destination)
+  pair is recorded in ``scheduler_deliveries`` so a saved report
+  whose delivery partially failed can be retried *only on the
+  destinations that did not succeed*.  The saved report does NOT
+  suppress recovery of an undelivered notification.
+- **Bounded retries.**  Each delivery row carries its own attempt
+  counter and back-off; we never retry forever.
+- **Status reporting.**  :func:`monitor.storage.database.scheduler_status`
+  returns the live counts and the most recent daily / weekly job
+  for the dashboard's Status tab.
+- **Configured universes.**  The scheduler reads its universe from
+  :mod:`monitor.research.config` so the same universe is used by
+  the manual ``research-scan`` / ``research-scheduler --once`` CLI
+  paths and by the persistent background loop.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -51,6 +59,7 @@ from monitor.research.reports import (
     build_weekly_payload,
     render_markdown,
     save_report,
+    ReportPayload,
 )
 from monitor.research.models.scoring import (
     CRYPTO_MODEL_VERSION,
@@ -60,6 +69,10 @@ from monitor.research.models.scoring import (
 from monitor.storage import database as db
 
 LOG = get_logger(__name__)
+
+# Maximum delivery attempts before the delivery row is marked failed.
+MAX_DELIVERY_ATTEMPTS = 5
+DELIVERY_BACKOFF_SECONDS = 60
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +108,19 @@ def _next_weekly_run(
 def _seconds_until(target: datetime) -> float:
     delta = target - _now_utc()
     return max(0.0, delta.total_seconds())
+
+
+# ---------------------------------------------------------------------------
+# Period label + dedup
+# ---------------------------------------------------------------------------
+
+
+def _period_label(kind: str, when: Optional[datetime] = None) -> str:
+    when = when or _now_utc()
+    if kind == "daily":
+        return f"daily-{when.strftime('%Y-%m-%d')}"
+    iso = when.isocalendar()
+    return f"weekly-{iso.year}-{iso.week:02d}"
 
 
 # ---------------------------------------------------------------------------
@@ -175,55 +201,8 @@ def _insufficient_symbols(
 
 
 # ---------------------------------------------------------------------------
-# Daily / weekly trigger
+# Scan orchestration
 # ---------------------------------------------------------------------------
-
-
-def _period_label(kind: str, when: Optional[datetime] = None) -> str:
-    when = when or _now_utc()
-    if kind == "daily":
-        return f"daily-{when.strftime('%Y-%m-%d')}"
-    iso = when.isocalendar()
-    return f"weekly-{iso.year}-{iso.week:02d}"
-
-
-def _latest_report_period(kind: str) -> Optional[str]:
-    """Return the period_label of the most-recent ``kind`` report, if any."""
-    for r in db.latest_reports(limit=20):
-        if r.period == kind:
-            # The period_label is encoded in the payload JSON; we
-            # re-derive it here so we don't rely on body_markdown.
-            try:
-                import json as _json
-
-                payload = _json.loads(r.payload_json) if r.payload_json else {}
-                return payload.get("period_label")
-            except (ValueError, AttributeError):
-                return None
-    return None
-
-
-def _already_delivered_for(kind: str, period_label: str) -> bool:
-    """Check if a report has already been saved for the given period.
-
-    Deduplication is based on the persisted ``payload.period_label``;
-    this works whether or not the dispatcher actually delivered the
-    report (e.g. when ``MONITOR_APPRISE_URLS`` is empty).  Without this
-    check a restart-after-crash would produce duplicate ``research_reports``
-    rows for the same calendar day / ISO week.
-    """
-    import json as _json
-
-    for r in db.latest_reports(limit=100):
-        if r.period != kind:
-            continue
-        try:
-            payload = _json.loads(r.payload_json) if r.payload_json else {}
-        except (ValueError, AttributeError):
-            continue
-        if payload.get("period_label") == period_label:
-            return True
-    return False
 
 
 def _scan_all_kinds() -> Dict[str, ScanReport]:
@@ -268,16 +247,10 @@ def _recent_news_for_kinds(kinds: List[str], limit: int = 5) -> List[Dict]:
     seen_fingerprints = set()
     for kind in kinds:
         try:
-            # ``ingest_hackernews`` accepts a query string.  We pass an
-            # asset-class-wide query so we cover the universe without
-            # needing the per-ticker call (which would be N HTTP
-            # requests).
             ingested = ingest_hackernews(query=kind, limit=limit)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("research.scheduler.news_failed kind=%s err=%s", kind, exc)
             continue
-        # ``ingest_hackernews`` returns an int; we re-read the recent
-        # news rows from the DB to grab the items we just persisted.
         try:
             stored = db.recent_news(symbols=None, limit=limit)
         except Exception as exc:  # noqa: BLE001
@@ -301,8 +274,78 @@ def _recent_news_for_kinds(kinds: List[str], limit: int = 5) -> List[Dict]:
     return out
 
 
-def _deliver_report(report_row, *, body_markdown: str) -> None:
-    """Push the report body through the notification dispatcher."""
+# ---------------------------------------------------------------------------
+# Per-destination delivery (durable)
+# ---------------------------------------------------------------------------
+
+
+def _collect_destination_ids() -> List[str]:
+    """Return the list of destination ids the dispatcher will try.
+
+    Read from ``MONITOR_APPRISE_URLS`` so the scheduler honours the
+    operator's config without re-importing the dispatcher.
+    """
+    raw = os.environ.get("MONITOR_APPRISE_URLS", "")
+    ids: List[str] = []
+    for url in (u.strip() for u in raw.split(",") if u.strip()):
+        dest = Destination.from_url(url)
+        ids.append(dest.url_id)
+    return ids
+
+
+def _deliver_for_job(job_id: int, report_row, body_markdown: str) -> None:
+    """Enqueue a delivery row for every configured destination.
+
+    The actual push is done by :meth:`ResearchScheduler._flush_deliveries`
+    which is called from the background loop.  We do NOT block here
+    so the scheduler can keep ticking at its configured cadence even
+    if one destination is rate-limited or unreachable.
+    """
+    schedule = research_config.schedule_for()
+    if not schedule.get("telegram_enabled", True):
+        LOG.info("research.scheduler.deliver.disabled")
+        return
+    for dest_id in _collect_destination_ids():
+        db.record_scheduler_delivery(
+            job_id=job_id,
+            destination_id=dest_id,
+            status="pending",
+        )
+    # Save the rendered body so the delivery loop can push it later.
+    path = _body_cache_path(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "report_id": report_row.id,
+                "title": f"Monitor System research - {report_row.period}",
+                "body_markdown": body_markdown,
+            },
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _body_cache_path(job_id: int) -> "Path":
+    from pathlib import Path
+
+    from monitor.core.config import get_settings
+
+    settings = get_settings()
+    settings.monitor_data_dir.mkdir(parents=True, exist_ok=True)
+    return settings.monitor_data_dir / "scheduler" / f"job-{job_id}.json"
+
+
+def _flush_deliveries() -> None:
+    """Push every pending delivery row whose retry window is due.
+
+    Honours the bounded-retry policy: a delivery that exceeds
+    ``MAX_DELIVERY_ATTEMPTS`` is marked ``failed`` permanently.
+    """
+    pending = db.list_pending_deliveries(limit=100)
+    if not pending:
+        return
     try:
         dispatcher = NotificationDispatcher()
     except Exception as exc:  # noqa: BLE001
@@ -311,109 +354,210 @@ def _deliver_report(report_row, *, body_markdown: str) -> None:
     if not dispatcher.has_targets:
         LOG.info("research.scheduler.no_destinations")
         return
-    title = f"Monitor System research - {report_row.period}"
-    results = dispatcher.notify(title, body_markdown)
-    any_success = False
-    for r in results:
-        if r.success:
-            any_success = True
-        else:
+    for delivery in pending:
+        job = db.list_jobs(limit=1)
+        # Look up the rendered body for this job.
+        path = _body_cache_path(delivery.job_id)
+        if not path.exists():
             LOG.warning(
-                "research.scheduler.deliver_failed target=%s err=%s",
-                r.target,
-                r.error,
+                "research.scheduler.delivery.body_missing job_id=%s delivery_id=%s",
+                delivery.job_id,
+                delivery.id,
             )
-    if any_success:
+            continue
         try:
-            db.mark_report_delivered(report_row.id)
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("research.scheduler.mark_delivered_failed err=%s", exc)
-
-
-def _run_daily(now: datetime) -> None:
-    label = _period_label("daily", now)
-    if _already_delivered_for("daily", label):
-        LOG.info("research.scheduler.daily.skip already_delivered label=%s", label)
-        return
-    reports = _scan_all_kinds()
-    top_eq = _top_snapshots(EQUITY_MODEL_VERSION, "stock", 5)
-    top_etf = _top_snapshots(ETF_MODEL_VERSION, "etf", 5)
-    top_crypto = _top_snapshots(CRYPTO_MODEL_VERSION, "crypto", 5)
-    news = _recent_news_for_kinds(["stock", "etf", "crypto"], limit=5)
-    insufficient = _insufficient_symbols(reports)
-    payload = _assemble_daily_payload(
-        top_equities=top_eq,
-        top_etfs=top_etf,
-        top_cryptos=top_crypto,
-        news=news,
-        insufficient=insufficient,
-    )
-    body = render_markdown(
-        # Re-hydrate a ReportPayload so we don't duplicate render logic.
-        # We re-import inside to avoid a circular import at module load.
-        __import__(
-            "monitor.research.reports", fromlist=["ReportPayload"]
-        ).ReportPayload(**payload)
-    )
-    from monitor.research.reports import ReportPayload as _RP
-
-    row = save_report(_RP(**payload), body_markdown=body)
-    LOG.info("research.scheduler.daily.saved id=%s label=%s", row.id, label)
-    schedule = research_config.schedule_for()
-    if schedule.get("telegram_enabled", True):
-        _deliver_report(row, body_markdown=body)
-
-
-def _run_weekly(now: datetime) -> None:
-    label = _period_label("weekly", now)
-    if _already_delivered_for("weekly", label):
-        LOG.info("research.scheduler.weekly.skip already_delivered label=%s", label)
-        return
-    reports = _scan_all_kinds()
-    top_eq = _top_snapshots(EQUITY_MODEL_VERSION, "stock", 5)
-    top_etf = _top_snapshots(ETF_MODEL_VERSION, "etf", 5)
-    top_crypto = _top_snapshots(CRYPTO_MODEL_VERSION, "crypto", 5)
-    news = _recent_news_for_kinds(["stock", "etf", "crypto"], limit=5)
-    insufficient = _insufficient_symbols(reports)
-    # Weekly score_changes: just surface the model_score from the most
-    # recent snapshots; a future Phase can compare against prior week's
-    # snapshots to populate real deltas.
-    score_changes: List[Dict] = []
-    for snap in (top_eq + top_etf + top_crypto):
-        score_changes.append(
-            {
-                "symbol": snap.symbol,
-                "class": snap.asset_kind,
-                "current_score": round(snap.model_score, 2),
-                "previous_score": "n/a",
-                "delta": "n/a",
-            }
+            LOG.warning(
+                "research.scheduler.delivery.body_parse_failed job_id=%s err=%s",
+                delivery.job_id,
+                exc,
+            )
+            continue
+        result = dispatcher.notify_one(
+            delivery.destination_id,
+            payload.get("title", "Monitor System research"),
+            payload.get("body_markdown", ""),
         )
-    payload = _assemble_weekly_payload(
-        top_equities=top_eq,
-        top_etfs=top_etf,
-        top_cryptos=top_crypto,
-        score_changes=score_changes,
-        news=news,
-        insufficient=insufficient,
-    )
-    from monitor.research.reports import ReportPayload as _RP
-
-    body = render_markdown(_RP(**payload))
-    row = save_report(_RP(**payload), body_markdown=body)
-    LOG.info("research.scheduler.weekly.saved id=%s label=%s", row.id, label)
-    schedule = research_config.schedule_for()
-    if schedule.get("telegram_enabled", True):
-        _deliver_report(row, body_markdown=body)
+        if result is None:
+            db.update_scheduler_delivery(
+                delivery.id,
+                status="failed",
+                attempts=delivery.attempts + 1,
+                last_error=f"unknown destination_id={delivery.destination_id}",
+            )
+            continue
+        if result.success:
+            db.update_scheduler_delivery(
+                delivery.id,
+                status="delivered",
+                attempts=delivery.attempts + 1,
+                delivered_at=_now_utc(),
+            )
+            db.mark_report_delivered(payload["report_id"])
+            continue
+        new_attempts = delivery.attempts + 1
+        if new_attempts >= MAX_DELIVERY_ATTEMPTS:
+            db.update_scheduler_delivery(
+                delivery.id,
+                status="failed",
+                attempts=new_attempts,
+                last_error=result.error,
+            )
+        else:
+            db.update_scheduler_delivery(
+                delivery.id,
+                status="retry",
+                attempts=new_attempts,
+                last_error=result.error,
+                next_attempt_at=_now_utc() + timedelta(seconds=DELIVERY_BACKOFF_SECONDS * new_attempts),
+            )
 
 
 # ---------------------------------------------------------------------------
-# Long-running thread
+# Job execution (used by run_once_now + the background loop)
+# ---------------------------------------------------------------------------
+
+
+def _execute_scheduled_job(
+    *,
+    kind: str,
+    when: datetime,
+    job_id: int,
+) -> bool:
+    """Run one scheduled job.  ``job_id`` is the pre-claimed scheduler_jobs row.
+
+    Returns ``True`` if a report was generated, ``False`` otherwise.
+    """
+    now = _now_utc()
+    db.mark_scheduler_job(
+        job_id,
+        status="running",
+        started_at=now,
+    )
+    try:
+        # Reload the universe from the configured YAML / env vars so
+        # manual and scheduled runs use the SAME list.
+        universes = research_config.effective_universes()
+        if not universes:
+            db.mark_scheduler_job(
+                job_id,
+                status="completed",
+                finished_at=_now_utc(),
+            )
+            return False
+        reports = _scan_all_kinds()
+        insufficient = _insufficient_symbols(reports)
+        top_eq = _top_snapshots(EQUITY_MODEL_VERSION, "stock", 5)
+        top_etf = _top_snapshots(ETF_MODEL_VERSION, "etf", 5)
+        top_crypto = _top_snapshots(CRYPTO_MODEL_VERSION, "crypto", 5)
+        news = _recent_news_for_kinds(["stock", "etf", "crypto"], limit=5)
+
+        if kind == "daily":
+            payload_dict = _assemble_daily_payload(
+                top_equities=top_eq,
+                top_etfs=top_etf,
+                top_cryptos=top_crypto,
+                news=news,
+                insufficient=insufficient,
+            )
+        else:
+            score_changes = [
+                {
+                    "symbol": snap.symbol,
+                    "class": snap.asset_kind,
+                    "current_score": round(snap.model_score, 2),
+                    "previous_score": "n/a",
+                    "delta": "n/a",
+                }
+                for snap in (top_eq + top_etf + top_crypto)
+            ]
+            payload_dict = _assemble_weekly_payload(
+                top_equities=top_eq,
+                top_etfs=top_etf,
+                top_cryptos=top_crypto,
+                score_changes=score_changes,
+                news=news,
+                insufficient=insufficient,
+            )
+
+        payload = ReportPayload(**payload_dict)
+        body = render_markdown(payload)
+        report_row = save_report(payload, body_markdown=body)
+        db.mark_scheduler_job(
+            job_id,
+            status="completed",
+            finished_at=_now_utc(),
+            report_id=report_row.id,
+        )
+        _deliver_for_job(job_id, report_row, body)
+        LOG.info(
+            "research.scheduler.job.completed kind=%s report_id=%s job_id=%s",
+            kind,
+            report_row.id,
+            job_id,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        LOG.exception("research.scheduler.job.failed kind=%s err=%s", kind, exc)
+        db.mark_scheduler_job(
+            job_id,
+            status="failed",
+            finished_at=_now_utc(),
+            error=str(exc)[:1000],
+        )
+        return False
+
+
+def _claim_and_run(kind: str, when: datetime) -> Optional[int]:
+    """Claim the (kind, label) slot and execute the job if successful.
+
+    Returns the job id when a fresh run was performed, ``None`` if
+    the slot was already taken by another instance (i.e. a duplicate).
+    """
+    label = _period_label(kind, when)
+    scheduled_for = when.replace(microsecond=0)
+    job_id = db.claim_scheduler_job(
+        period_kind=kind,
+        period_label=label,
+        scheduled_for=scheduled_for,
+    )
+    if job_id is None:
+        LOG.info(
+            "research.scheduler.claim.duplicate kind=%s label=%s",
+            kind,
+            label,
+        )
+        return None
+    LOG.info(
+        "research.scheduler.claim.ok kind=%s label=%s job_id=%s",
+        kind,
+        label,
+        job_id,
+    )
+    _execute_scheduled_job(kind=kind, when=when, job_id=job_id)
+    return job_id
+
+
+# ---------------------------------------------------------------------------
+# Background loop
 # ---------------------------------------------------------------------------
 
 
 class ResearchScheduler:
-    """Background scheduler; one instance per worker process."""
+    """Background scheduler; one instance per worker process.
+
+    Phase 3B invariants:
+
+    - **Thread-safe.**  ``start()`` / ``stop()`` use an internal lock.
+    - **Crash-recovery on start.**  ``start()`` flips every
+      ``status='running'`` row back to ``recovered`` so the first
+      loop iteration picks it up.
+    - **Idempotent claim.**  ``run_once_now`` uses
+      :func:`claim_scheduler_job` to atomically reserve the slot.
+    - **Status reporting.**  ``status()`` returns the live state
+      for the dashboard.
+    """
 
     def __init__(self) -> None:
         self._stop = threading.Event()
@@ -427,6 +571,15 @@ class ResearchScheduler:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
+            # Phase 3B: recover any job that was 'running' when the
+            # previous worker died.  Without this, the row stays in
+            # 'running' forever and the cron never re-runs it.
+            recovered = db.recover_interrupted_scheduler_jobs()
+            if recovered:
+                LOG.info(
+                    "research.scheduler.recovered_interrupted count=%d",
+                    recovered,
+                )
             self._stop.clear()
             self._thread = threading.Thread(
                 target=self._run_forever,
@@ -438,40 +591,78 @@ class ResearchScheduler:
             return True
 
     def stop(self, timeout: float = 5.0) -> bool:
-        """Signal the thread to exit and wait for it to join."""
         self._stop.set()
         if self._thread is None:
             return True
         self._thread.join(timeout=timeout)
         joined = not self._thread.is_alive()
-        # Clear the thread reference so a subsequent ``start()`` can
-        # spawn a fresh thread.  Without this the next ``start()`` would
-        # still see ``self._thread is not None`` (even though
-        # ``is_alive()`` is False) and refuse.
         self._thread = None
         LOG.info("research.scheduler.stopped joined=%s", joined)
         return joined
 
+    def status(self) -> Dict:
+        """Return the scheduler status snapshot for the dashboard."""
+        snap = db.scheduler_status()
+        snap["running"] = bool(self._thread is not None and self._thread.is_alive())
+        snap["next_daily_at"] = _next_daily_run(
+            _now_utc(),
+            int(research_config.schedule_for().get("daily_hour_utc", 6)),
+        ).isoformat()
+        snap["next_weekly_at"] = _next_weekly_run(
+            _now_utc(),
+            int(research_config.schedule_for().get("weekly_day", 0)),
+            int(research_config.schedule_for().get("weekly_hour_utc", 6)),
+        ).isoformat()
+        return snap
+
     def run_once_now(self, *, daily: bool = True, weekly: bool = True) -> Dict[str, int]:
-        """Synchronously run a daily / weekly scan + report cycle.
+        """Synchronously claim + execute today's daily and weekly jobs.
 
         Used by the CLI ``--once`` path and by tests.
         """
         configure_logging()
-        results = {"daily": 0, "weekly": 0}
+        now = _now_utc()
+        results = {"daily": 0, "weekly": 0, "daily_job_id": None, "weekly_job_id": None}
         if daily:
             try:
-                _run_daily(_now_utc())
-                results["daily"] = 1
+                job_id = _claim_and_run("daily", now)
+                if job_id is not None:
+                    results["daily"] = 1
+                    results["daily_job_id"] = job_id
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("research.scheduler.daily_failed err=%s", exc)
         if weekly:
             try:
-                _run_weekly(_now_utc())
-                results["weekly"] = 1
+                job_id = _claim_and_run("weekly", now)
+                if job_id is not None:
+                    results["weekly"] = 1
+                    results["weekly_job_id"] = job_id
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("research.scheduler.weekly_failed err=%s", exc)
+        # Always drain pending deliveries so a manual ``--once`` run
+        # still pushes reports.
+        try:
+            _flush_deliveries()
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("research.scheduler.flush_deliveries_failed err=%s", exc)
         return results
+
+    def _process_pending_jobs(self) -> None:
+        """Catch-up loop: run every ``pending`` / ``recovered`` job
+        whose ``scheduled_for`` is due."""
+        now = _now_utc()
+        for job in db.list_pending_scheduler_jobs(now=now, limit=20):
+            LOG.info(
+                "research.scheduler.recover.job job_id=%s kind=%s label=%s",
+                job.id,
+                job.period_kind,
+                job.period_label,
+            )
+            _execute_scheduled_job(
+                kind=job.period_kind,
+                when=job.scheduled_for,
+                job_id=job.id,
+            )
 
     def _run_forever(self) -> None:
         configure_logging()
@@ -486,34 +677,41 @@ class ResearchScheduler:
             next_daily.isoformat(),
             next_weekly.isoformat(),
         )
+        last_flush = _now_utc()
         while not self._stop.is_set():
             now = _now_utc()
             if now >= next_daily:
-                try:
-                    _run_daily(now)
-                except Exception as exc:  # noqa: BLE001
-                    LOG.warning("research.scheduler.daily_failed err=%s", exc)
+                _claim_and_run("daily", now)
                 next_daily = _next_daily_run(now, daily_hour)
             if now >= next_weekly:
-                try:
-                    _run_weekly(now)
-                except Exception as exc:  # noqa: BLE001
-                    LOG.warning("research.scheduler.weekly_failed err=%s", exc)
+                _claim_and_run("weekly", now)
                 next_weekly = _next_weekly_run(now, weekly_day, weekly_hour)
-            # Sleep until the earlier of the two next runs or 60s.
-            sleep_for = min(_seconds_until(next_daily), _seconds_until(next_weekly), 60.0)
+            # Catch up on recovered / pending jobs at most every minute.
+            if (now - last_flush).total_seconds() >= 30:
+                try:
+                    self._process_pending_jobs()
+                    _flush_deliveries()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("research.scheduler.tick.error err=%s", exc)
+                last_flush = now
+            sleep_for = min(
+                _seconds_until(next_daily),
+                _seconds_until(next_weekly),
+                30.0,
+            )
             self._stop.wait(timeout=sleep_for)
 
 
 __all__ = [
+    "MAX_DELIVERY_ATTEMPTS",
     "ResearchScheduler",
     "_assemble_daily_payload",
     "_assemble_weekly_payload",
+    "_claim_and_run",
+    "_flush_deliveries",
     "_insufficient_symbols",
     "_next_daily_run",
     "_next_weekly_run",
     "_period_label",
-    "_run_daily",
-    "_run_weekly",
     "_scan_all_kinds",
 ]

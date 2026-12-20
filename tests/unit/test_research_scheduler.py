@@ -136,15 +136,11 @@ scanner:
 
 
 def test_scheduler_run_once_creates_daily_and_weekly_reports(monkeypatch):
-    """A synchronous ``run_once_now`` produces one daily + one weekly
-    report row each, and no second run duplicates them within the
-    same period."""
-    from monitor.research.models.scoring import (
-        CRYPTO_MODEL_VERSION,
-        EQUITY_MODEL_VERSION,
-        ETF_MODEL_VERSION,
-    )
-
+    """A synchronous ``run_once_now`` claims one daily + one weekly
+    job and produces exactly one report row per kind.  A second run
+    within the same period is deduped via the
+    ``(period_kind, period_label)`` unique constraint.
+    """
     monkeypatch.setattr(
         "monitor.research.scheduler.scan_universe",
         lambda universe, **kw: _fake_scan_report(universe),
@@ -162,17 +158,27 @@ def test_scheduler_run_once_creates_daily_and_weekly_reports(monkeypatch):
         lambda reports: [],
     )
     monkeypatch.setattr(
-        "monitor.research.scheduler._deliver_report",
+        "monitor.research.scheduler._deliver_for_job",
+        lambda *a, **kw: None,
+    )
+    monkeypatch.setattr(
+        "monitor.research.scheduler._flush_deliveries",
         lambda *a, **kw: None,
     )
     scheduler = ResearchScheduler()
-    scheduler.run_once_now()
+    result = scheduler.run_once_now()
+    assert result["daily"] == 1
+    assert result["weekly"] == 1
     rows = db.latest_reports(limit=10)
     periods = [r.period for r in rows]
     assert "daily" in periods
     assert "weekly" in periods
-    # A second run within the same period must NOT duplicate rows.
-    scheduler.run_once_now()
+    # Second run within the same period: both slots are taken, so
+    # daily / weekly counters are 0 again.  ``claim_scheduler_job``
+    # returns None and ``run_once_now`` does not write a second row.
+    result2 = scheduler.run_once_now()
+    assert result2["daily"] == 0
+    assert result2["weekly"] == 0
     rows_after = db.latest_reports(limit=10)
     daily_count = sum(1 for r in rows_after if r.period == "daily")
     weekly_count = sum(1 for r in rows_after if r.period == "weekly")
@@ -199,10 +205,10 @@ def test_scheduler_thread_start_stop():
 
 
 def test_scheduler_telegram_delivery_marks_report_delivered(monkeypatch):
-    """When the dispatcher has at least one destination the scheduler
-    pushes the report and flips ``delivered=True``."""
-    from monitor.research.scheduler import _run_daily
-
+    """When a destination is configured and the dispatcher
+    succeeds, the delivery row flips to ``delivered`` and the
+    linked report is marked delivered.
+    """
     monkeypatch.setattr(
         "monitor.research.scheduler.scan_universe",
         lambda universe, **kw: _fake_scan_report(universe),
@@ -219,27 +225,52 @@ def test_scheduler_telegram_delivery_marks_report_delivered(monkeypatch):
         "monitor.research.scheduler._insufficient_symbols",
         lambda reports: [],
     )
+    monkeypatch.setattr(
+        "monitor.research.scheduler._collect_destination_ids",
+        lambda: ["telegram:bot:****"],
+    )
 
-    # Pretend the dispatcher is configured with one destination that
-    # always succeeds.
-    delivered_calls = []
+    class _FakeResult:
+        def __init__(self, success):
+            self.success = success
+            self.target = "telegram:bot:****"
+            self.error = None if success else "boom"
 
     class _FakeDispatcher:
         has_targets = True
-        destinations = [MagicMock(url_id="telegram:bot:****")]
+        destinations = []
 
-        def notify(self, title, body):
-            delivered_calls.append((title, body))
-            return [
-                MagicMock(success=True, target="telegram:bot:****", error=None)
-            ]
+        def notify_one(self, destination_id, title, body):
+            return _FakeResult(success=True)
 
     monkeypatch.setattr(
         "monitor.research.scheduler.NotificationDispatcher",
         lambda: _FakeDispatcher(),
     )
-    _run_daily(datetime.now(timezone.utc))
-    assert delivered_calls, "dispatcher.notify should have been called"
+
+    # Direct call into the durable job executor.
+    job_id = db.claim_scheduler_job(
+        period_kind="daily",
+        period_label=f"daily-test-{datetime.now(timezone.utc).isoformat()}",
+        scheduled_for=datetime.now(timezone.utc),
+    )
+    assert job_id is not None
+    # Run the job through the new executor so the body cache gets
+    # populated + the delivery row is enqueued.
+    from monitor.research.scheduler import _execute_scheduled_job
+
+    ok = _execute_scheduled_job(
+        kind="daily",
+        when=datetime.now(timezone.utc),
+        job_id=job_id,
+    )
+    assert ok
+    pending = db.list_pending_deliveries(limit=10)
+    assert pending, "delivery row should have been enqueued"
+    # Flush deliveries: dispatcher returns success -> row flips.
+    from monitor.research.scheduler import _flush_deliveries
+
+    _flush_deliveries()
     # Latest daily report should now be ``delivered=True``.
     rows = [r for r in db.latest_reports(limit=5) if r.period == "daily"]
     assert rows
