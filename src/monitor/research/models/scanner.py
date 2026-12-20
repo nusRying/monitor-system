@@ -53,6 +53,7 @@ from monitor.research.models.scoring import (
     score_equity,
     score_etf,
 )
+from monitor.research.providers import sec_edgar as se
 from monitor.research.providers.sec_edgar import (
     DEFAULT_USER_AGENT,
     ForeignIssuerError,
@@ -322,12 +323,20 @@ def fetch_equity_fundamentals(
     *,
     yahoo_history: Optional[pd.DataFrame] = None,
     user_agent: str = DEFAULT_USER_AGENT,
+    as_of: Optional[datetime] = None,
 ) -> EquityFundamentalsBundle:
     """Fetch SEC companyfacts + Yahoo ratios, build EquityInputs.
 
     Handles missing data explicitly: missing ratios / metrics surface
     as ``None``. Recent YoY comparison requires both current and prior
     period with matching unit / scale.
+
+    Phase 4A: ``as_of`` is a back-test cutoff.  When provided we
+    forward it to :func:`sec_edgar.fetch_all_metrics` so only
+    observations filed on or before ``as_of`` are eligible, and to
+    :func:`sec_edgar.latest_observation` so per-metric selection
+    honours the same window.  Real production scans omit it; the
+    backtesting engine always passes it.
     """
     observations: List[FundamentalObservation] = []
     inputs = EquityInputs()
@@ -339,7 +348,7 @@ def fetch_equity_fundamentals(
         LOG.debug("equity.fundamentals.no_cik ticker=%s", ticker)
     else:
         try:
-            facts = fetch_all_metrics(cik, user_agent=user_agent)
+            facts = fetch_all_metrics(cik, user_agent=user_agent, as_of=as_of)
         except (SecEdgarError, SecEdgarRateLimited) as exc:
             LOG.warning("equity.fundamentals.sec_failed ticker=%s err=%s", ticker, exc)
             facts = {}
@@ -361,7 +370,12 @@ def fetch_equity_fundamentals(
             rows = facts.get(concept, [])
             if not rows:
                 continue
-            latest = rows[-1]
+            # Phase 4A: use an explicit helper, not ``rows[-1]``; the
+            # underlying list is sorted descending so ``[-1]`` is the
+            # OLDEST observation.
+            latest = se.latest_observation(rows, as_of=as_of)
+            if latest is None:
+                continue
             inputs_attr_map = {
                 "revenue": "revenue",
                 "net_income": "net_income",
@@ -405,8 +419,12 @@ def fetch_equity_fundamentals(
             rows = facts.get(metric_name, [])
             if not rows:
                 return
-            latest = rows[-1]
-            prior = prior_year_period(latest, rows)
+            latest = se.latest_observation(rows, as_of=as_of)
+            if latest is None:
+                return
+            prior = se.prior_year_observation(latest, rows, as_of=as_of)
+            if prior is None:
+                return
             yoy = compute_yoy(latest, prior)
             if yoy is not None:
                 setattr(inputs, attr_name, yoy)
@@ -419,13 +437,18 @@ def fetch_equity_fundamentals(
         # Need to find matching prior period: pair current + prior by
         # period_end & period_type.
         if rev_now and capex_now:
-            latest_rev = rev_now[-1]
-            prior_rev = prior_year_period(latest_rev, rev_now)
+            latest_rev = se.latest_observation(rev_now, as_of=as_of)
+            prior_rev = (
+                se.prior_year_observation(latest_rev, rev_now, as_of=as_of)
+                if latest_rev is not None
+                else None
+            )
             latest_capex = None
-            for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
-                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit:
-                    latest_capex = cand
-                    break
+            if latest_rev is not None:
+                for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit:
+                        latest_capex = cand
+                        break
             if prior_rev:
                 for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
                     if cand.period_end == prior_rev.period_end and cand.unit == prior_rev.unit:
@@ -448,36 +471,39 @@ def fetch_equity_fundamentals(
         eq = facts.get("StockholdersEquity", [])
 
         if rev and gp:
-            latest_rev = rev[-1]
+            latest_rev = se.latest_observation(rev, as_of=as_of)
             latest_gp = None
-            for cand in sorted(gp, key=lambda r: (r.period_end, r.filed_at), reverse=True):
-                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
-                    latest_gp = cand
-                    break
+            if latest_rev is not None:
+                for cand in sorted(gp, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
+                        latest_gp = cand
+                        break
             if latest_gp:
                 gm = compute_gross_margin(latest_gp, latest_rev)
                 if gm is not None:
                     inputs.gross_margin = gm
 
         if rev and opi:
-            latest_rev = rev[-1]
+            latest_rev = se.latest_observation(rev, as_of=as_of)
             latest_opi = None
-            for cand in sorted(opi, key=lambda r: (r.period_end, r.filed_at), reverse=True):
-                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
-                    latest_opi = cand
-                    break
+            if latest_rev is not None:
+                for cand in sorted(opi, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
+                        latest_opi = cand
+                        break
             if latest_opi:
                 om = compute_operating_margin(latest_opi, latest_rev)
                 if om is not None:
                     inputs.operating_margin = om
 
         if ni and eq:
-            latest_ni = ni[-1]
+            latest_ni = se.latest_observation(ni, as_of=as_of)
             latest_eq = None
-            for cand in sorted(eq, key=lambda r: (r.period_end, r.filed_at), reverse=True):
-                if cand.period_end == latest_ni.period_end and cand.unit == latest_ni.unit and cand.scale == latest_ni.scale:
-                    latest_eq = cand
-                    break
+            if latest_ni is not None:
+                for cand in sorted(eq, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == latest_ni.period_end and cand.unit == latest_ni.unit and cand.scale == latest_ni.scale:
+                        latest_eq = cand
+                        break
             if latest_eq:
                 re_ = compute_roe(latest_ni, latest_eq)
                 if re_ is not None:
@@ -487,12 +513,13 @@ def fetch_equity_fundamentals(
         # same period (also balances, so accept both Q-end and FY-end).
         debt = facts.get("LongTermDebtNoncurrent", [])
         if debt and eq:
-            latest_eq = eq[-1]
+            latest_eq = se.latest_observation(eq, as_of=as_of)
             latest_debt = None
-            for cand in sorted(debt, key=lambda r: (r.period_end, r.filed_at), reverse=True):
-                if cand.period_end == latest_eq.period_end and cand.unit == latest_eq.unit and cand.scale == latest_eq.scale:
-                    latest_debt = cand
-                    break
+            if latest_eq is not None:
+                for cand in sorted(debt, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == latest_eq.period_end and cand.unit == latest_eq.unit and cand.scale == latest_eq.scale:
+                        latest_debt = cand
+                        break
             if latest_debt:
                 de = compute_debt_to_equity(latest_debt, latest_eq)
                 if de is not None:
@@ -501,15 +528,16 @@ def fetch_equity_fundamentals(
         # FCF availability flag (only set True when FCF is positive
         # in matching units / scale). We do NOT fabricate FCF.
         if rev_now and capex_now:
-            latest_rev = rev_now[-1]
-            for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
-                if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
-                    fcf = compute_fcf(latest_rev, cand)
-                    if fcf is not None:
-                        inputs.free_cash_flow = fcf
-                        if fcf > 0:
+            latest_rev = se.latest_observation(rev_now, as_of=as_of)
+            if latest_rev is not None:
+                for cand in sorted(capex_now, key=lambda r: (r.period_end, r.filed_at), reverse=True):
+                    if cand.period_end == latest_rev.period_end and cand.unit == latest_rev.unit and cand.scale == latest_rev.scale:
+                        fcf = compute_fcf(latest_rev, cand)
+                        if fcf is not None:
                             inputs.free_cash_flow = fcf
-                    break
+                            if fcf > 0:
+                                inputs.free_cash_flow = fcf
+                        break
 
     # Yahoo ratios
     snapshot = None
@@ -756,15 +784,30 @@ def scan_one(
     now: Optional[datetime] = None,
     user_agent: str = DEFAULT_USER_AGENT,
     min_history_bars: int = 250,
-) -> Tuple[Optional[ResearchScore], Optional[ScanError], List[FundamentalObservation]]:
-    """Score a single symbol. Returns (score, error, observations).
+    as_of: Optional[datetime] = None,
+    universe_kind: Optional[str] = None,
+    universe_size: Optional[int] = None,
+    scan_job_id: Optional[str] = None,
+) -> Tuple[Optional[ResearchScore], Optional[ScanError], List[FundamentalObservation], Optional[IndicatorSet]]:
+    """Score a single symbol. Returns (score, error, observations, indicators).
 
     score is None when the symbol failed. error is populated when the
     symbol was skipped.
+
+    Phase 4A: ``as_of`` is the back-test cutoff.  When provided we
+    forward it to :func:`sec_edgar.fetch_all_metrics` and to
+    :func:`compute_indicators` so neither helper can leak future
+    observations into the score.
+
+    Phase 4A: ``scan_job_id`` / ``universe_kind`` / ``universe_size`` are
+    forwarded to :func:`record_research_snapshot` so every persisted
+    row carries the scheduler provenance.  ``scan_job_id`` defaults
+    to the local ``job_id`` argument when the caller does not pass one.
     """
     now = now or datetime.now(timezone.utc)
     sym = symbol.strip().upper()
     job_id = job_id or _new_job_id()
+    effective_scan_job_id = scan_job_id or job_id
 
     # 1. Historical price data.
     df = _ensure_yahoo_history(sym, asset_kind, required_bars=min_history_bars)
@@ -777,15 +820,21 @@ def scan_one(
             return None, ScanError(
                 sym,
                 f"insufficient price history: {len(df) if df is not None else 0} bars; need {min_history_bars if asset_kind != 'crypto' else crypto_min}",
-            ), []
+            ), [], None
 
     indicators: Optional[IndicatorSet] = None
+    observation_as_of: Optional[datetime] = None
     if df is not None and len(df) > 0:
-        indicators = compute_indicators(sym, df)
+        indicators = compute_indicators(
+            sym, df, asset_kind=asset_kind, as_of=as_of
+        )
+        observation_as_of = indicators.observation_as_of
 
     # 2. Fundamentals + scoring inputs.
     if asset_kind == "stock":
-        fundamentals = fetch_equity_fundamentals(sym, yahoo_history=df, user_agent=user_agent)
+        fundamentals = fetch_equity_fundamentals(
+            sym, yahoo_history=df, user_agent=user_agent, as_of=as_of
+        )
         inputs = build_equity_inputs(fundamentals=fundamentals, indicators=indicators)
         observations = fundamentals.observations
         score = score_equity(sym, inputs, now=now)
@@ -812,15 +861,35 @@ def scan_one(
         observations = []
         score = score_crypto(sym, inputs, now=now)
     else:
-        return None, ScanError(sym, f"unknown asset_kind '{asset_kind}'"), []
+        return None, ScanError(sym, f"unknown asset_kind '{asset_kind}'"), [], indicators
 
-    # 3. Persist.
+    # 3. Persist with full provenance (Phase 4A).  ``scan_job_id``
+    # and ``universe_kind``/``universe_size`` ride along so every
+    # snapshot can be attributed to its scheduler run.
+    indicator_metrics = (
+        indicators.to_dict() if indicators is not None else None
+    )
     try:
-        snap = db.record_research_snapshot(score=score)
+        snap = db.record_research_snapshot(
+            score=score,
+            raw_inputs=score.raw_inputs,
+            indicator_metrics=indicator_metrics,
+            sources=[
+                {"kind": "yahoo", "symbol": sym},
+                {"kind": "sec_edgar", "symbol": sym},
+            ] if asset_kind == "stock" else [{"kind": "yahoo", "symbol": sym}],
+            observation_as_of=observation_as_of,
+            computed_at=indicators.computed_at if indicators else now,
+            scan_job_id=effective_scan_job_id,
+            universe_kind=universe_kind,
+            universe_size=universe_size,
+            observations=observations,
+            unsupported_fields=score.unsupported_fields,
+        )
     except Exception as exc:  # noqa: BLE001
-        return None, ScanError(sym, f"persist_failed: {exc}"), observations
+        return None, ScanError(sym, f"persist_failed: {exc}"), observations, indicators
 
-    return score, None, observations
+    return score, None, observations, indicators
 
 
 def scan_universe(
@@ -830,6 +899,7 @@ def scan_universe(
     job_id: Optional[str] = None,
     min_history_bars: int = 250,
     user_agent: str = DEFAULT_USER_AGENT,
+    as_of: Optional[datetime] = None,
 ) -> ScanReport:
     job_id = job_id or _new_job_id()
     symbols_list = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
@@ -842,12 +912,16 @@ def scan_universe(
 
     for sym in symbols_list:
         report.scanned += 1
-        score, err, _ = scan_one(
+        score, err, _observations, _indicators = scan_one(
             sym,
             asset_kind,
             job_id=job_id,
             min_history_bars=min_history_bars,
             user_agent=user_agent,
+            as_of=as_of,
+            universe_kind=asset_kind,
+            universe_size=len(symbols_list),
+            scan_job_id=job_id,
         )
         if err is not None:
             report.skipped += 1

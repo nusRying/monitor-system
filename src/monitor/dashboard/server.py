@@ -787,7 +787,7 @@ def _register_routes(app: FastAPI) -> None:
         from monitor.research.models.scanner import scan_one
 
         try:
-            score, _err, _obs = scan_one(symbol.upper(), asset_kind)
+            score, _err, _obs, _indicators = scan_one(symbol.upper(), asset_kind)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("dashboard.fundamentals.scan_failed symbol=%s err=%s", symbol, exc)
             score = None

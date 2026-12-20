@@ -1775,39 +1775,53 @@ def record_research_snapshot(
         s.add(snap)
         s.flush()
         s.refresh(snap)
-        # Persist the underlying FundamentalObservation rows so the
-        # dashboard and any future backtest can see the raw inputs.
+        # Persist the underlying FundamentalObservation rows inside the
+        # SAME session so the snapshot and its source rows cannot
+        # drift apart.  Phase 4A previously opened a nested
+        # session per observation which deadlocked on SQLite WAL.
         if observations:
             for obs in observations:
                 if obs is None:
                     continue
-                # obs is a FundamentalObservation dataclass
                 metric = getattr(obs, "metric", None)
                 period_end = getattr(obs, "period_end", None)
                 period_type = getattr(obs, "period_type", None)
                 if not metric or period_end is None or period_type is None:
                     continue
-                try:
-                    upsert_fundamental(
-                        symbol=snap.symbol,
-                        metric=metric,
-                        metric_value=getattr(obs, "value", None),
-                        period_type=str(period_type),
-                        period_end=period_end,
-                        fiscal_year=getattr(obs, "fiscal_year", None),
-                        reporting_currency="USD",
-                        scale=getattr(obs, "scale", "") or "",
-                        source_url=getattr(obs, "source_url", "") or "",
-                        source_name=getattr(obs, "source_name", "") or "SEC EDGAR companyfacts",
-                        filed_at=getattr(obs, "filed_at", None),
+                sym = snap.symbol
+                existing = s.execute(
+                    select(FundamentalSnapshot).where(
+                        FundamentalSnapshot.symbol == sym,
+                        FundamentalSnapshot.metric == metric,
+                        FundamentalSnapshot.period_end == period_end,
+                        FundamentalSnapshot.period_type == period_type,
                     )
-                except Exception as exc:  # noqa: BLE001
-                    LOG.warning(
-                        "snapshot.observation_persist_failed symbol=%s metric=%s err=%s",
-                        snap.symbol,
-                        metric,
-                        exc,
-                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    existing.metric_value = getattr(obs, "value", None)
+                    existing.reporting_currency = "USD"
+                    existing.scale = getattr(obs, "scale", "") or ""
+                    existing.source_url = (getattr(obs, "source_url", "") or "")[:512]
+                    existing.source_name = (getattr(obs, "source_name", "") or "SEC EDGAR companyfacts")[:64]
+                    existing.filed_at = getattr(obs, "filed_at", None)
+                    existing.fiscal_year = getattr(obs, "fiscal_year", None)
+                    s.flush()
+                    continue
+                fs = FundamentalSnapshot(
+                    symbol=sym,
+                    metric=metric,
+                    metric_value=getattr(obs, "value", None),
+                    period_type=str(period_type),
+                    period_end=period_end,
+                    fiscal_year=getattr(obs, "fiscal_year", None),
+                    reporting_currency="USD",
+                    scale=getattr(obs, "scale", "") or "",
+                    source_url=(getattr(obs, "source_url", "") or "")[:512],
+                    source_name=(getattr(obs, "source_name", "") or "SEC EDGAR companyfacts")[:64],
+                    filed_at=getattr(obs, "filed_at", None),
+                )
+                s.add(fs)
+                s.flush()
     return snap
 
 

@@ -803,6 +803,134 @@ def latest_period(
     return max(filtered, key=lambda v: (v.period_end, v.filed_at))
 
 
+def latest_observation(
+    values: Iterable[FundamentalValue],
+    *,
+    period_type: Optional[str] = None,
+    as_of: Optional[datetime] = None,
+) -> Optional[FundamentalValue]:
+    """Pick the most-recent observation whose ``filed_at <= as_of``.
+
+    Phase 4A invariant: callers MUST NOT reach for ``rows[-1]``; the
+    underlying list is sorted descending by ``period_end`` /
+    ``filed_at``, so ``[-1]`` is the *oldest* observation.  This
+    helper makes the "most recent" selection explicit so future
+    contributors cannot silently regress to the wrong end of the
+    list.
+
+    ``as_of`` (optional) acts as a back-test cutoff: only
+    observations filed on or before ``as_of`` are eligible.
+    """
+    if as_of is not None:
+        _reject_future(as_of, label="latest_observation.as_of")
+    cutoff = (
+        as_of
+        if as_of is None
+        else (
+            as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+        )
+    )
+    best: Optional[FundamentalValue] = None
+    for v in values:
+        if period_type is not None and v.period_type != period_type:
+            continue
+        if cutoff is not None:
+            filed = (
+                v.filed_at
+                if v.filed_at.tzinfo
+                else v.filed_at.replace(tzinfo=timezone.utc)
+            )
+            if filed > cutoff:
+                continue
+        if best is None or (v.period_end, v.filed_at) > (best.period_end, best.filed_at):
+            best = v
+    return best
+
+
+def most_recent_quarterly(values: Iterable[FundamentalValue]) -> Optional[FundamentalValue]:
+    """Most-recent observation restricted to ``Q1`` / ``Q2`` / ``Q3`` / ``Q4``.
+
+    SEC companyfacts sometimes carries both quarterly AND FY entries for
+    the same concept; the FY entry typically has a later
+    ``period_end`` but may have a *later* ``filed_at`` than the
+    quarterly one.  The "most recent quarterly" selector is what the
+    scanner wants when computing YoY; full-year FY observations are
+    only appropriate as the *base* period.
+    """
+    return latest_period(values, period_type="Q3") or latest_period(
+        values, period_type="Q2"
+    ) or latest_period(values, period_type="Q1") or latest_period(
+        values, period_type="Q4"
+    )
+
+
+def most_recent_fy(values: Iterable[FundamentalValue]) -> Optional[FundamentalValue]:
+    """Most-recent ``FY`` observation; ``None`` if the issuer has
+    never filed a 10-K for the concept."""
+    return latest_period(values, period_type="FY")
+
+
+def observation_for_period(
+    values: Iterable[FundamentalValue],
+    *,
+    period_end: datetime,
+) -> Optional[FundamentalValue]:
+    """Pick the observation whose ``period_end`` matches
+    ``period_end`` (with the most-recent ``filed_at`` if multiple
+    amendments exist for the same period)."""
+    best: Optional[FundamentalValue] = None
+    for v in values:
+        if v.period_end != period_end:
+            continue
+        if best is None or v.filed_at > best.filed_at:
+            best = v
+    return best
+
+
+def prior_year_observation(
+    current: FundamentalValue,
+    values: Iterable[FundamentalValue],
+    *,
+    as_of: Optional[datetime] = None,
+) -> Optional[FundamentalValue]:
+    """Pick the prior-year observation that matches the current
+    ``period_type`` and is ~365 days earlier than the current
+    ``period_end``.  Honours ``as_of`` as a back-test cutoff.
+    """
+    if as_of is not None:
+        _reject_future(as_of, label="prior_year_observation.as_of")
+    cutoff = (
+        as_of
+        if as_of is None
+        else (
+            as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+        )
+    )
+    best: Optional[FundamentalValue] = None
+    for v in values:
+        if v.period_type != current.period_type:
+            continue
+        if v.fiscal_year != (current.fiscal_year or 0) - 1:
+            continue
+        if v.period_end >= current.period_end:
+            continue
+        if (current.period_end - v.period_end).days < 300:
+            continue
+        if (current.period_end - v.period_end).days > 460:
+            continue
+        if cutoff is not None:
+            filed = (
+                v.filed_at
+                if v.filed_at.tzinfo
+                else v.filed_at.replace(tzinfo=timezone.utc)
+            )
+            if filed > cutoff:
+                continue
+        if best is None or (v.period_end, v.filed_at) > (best.period_end, best.filed_at):
+            best = v
+    return best
+
+
 def prior_year_period(
     current: FundamentalValue,
     values: Iterable[FundamentalValue],
@@ -998,9 +1126,14 @@ __all__ = [
     "fetch_concept",
     "fetch_metric",
     "get_user_agent",
+    "latest_observation",
     "latest_period",
     "metric_slug",
+    "most_recent_fy",
+    "most_recent_quarterly",
     "normalize_cik",
+    "observation_for_period",
+    "prior_year_observation",
     "prior_year_period",
     "reset_ticker_table_cache",
     "resolve_cik",
