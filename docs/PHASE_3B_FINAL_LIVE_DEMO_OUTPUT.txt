@@ -1,0 +1,50 @@
+﻿start
+env set
+cfg ok
+cache reset
+=== CIK resolution (live SEC www.sec.gov) ===
+2026-12-20 19:23:15 INFO    monitor.research.providers.sec_edgar :: sec.ticker_table.loaded size=10331
+  NVDA   -> 0001045810
+  AMD    -> 0000002488
+  MSFT   -> 0000789019
+  SPY    -> 0000884394
+
+=== Price history (Yahoo) ===
+  NVDA  : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=141.22 adjclose=no
+  AMD   : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=512.84 adjclose=no
+  MSFT  : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=452.15 adjclose=no
+  SPY   : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=727.39 adjclose=no
+  COIN:bitcoin    : bars=92 latest_ts=2026-12-17 00:00:00 latest_close=43994.00
+  COIN:ethereum   : bars=92 latest_ts=2026-12-17 00:00:00 latest_close=1358.93
+
+=== SEC fundamentals (live) ===
+  NVDA  : metrics_with_data=['Assets', 'NetIncomeLoss', 'Revenues', 'StockholdersEquity']
+  AMD   : metrics_with_data=['Assets', 'NetIncomeLoss', 'Revenues', 'StockholdersEquity']
+  MSFT  : metrics_with_data=['Assets', 'NetIncomeLoss', 'Revenues', 'StockholdersEquity']
+  SPY   : EXC SEC EDGAR HTTP 404 for https://data.sec.gov/api/xbrl/companyfacts/CIK0000884394.json: <?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>api/xbrl/companyfacts/CIK0000884394.json</Key><RequestId>JSTSJ7MVW75D3WTQ</
+
+=== scan_one() (live providers) ===
+  NVDA             (stock): id=2 overall=48.26 completeness=0.44 actionable=False obs=10
+  AMD              (stock): id=4 overall=46.14 completeness=0.50 actionable=False obs=9
+  MSFT             (stock): id=6 overall=62.95 completeness=0.39 actionable=False obs=10
+  SPY              (etf): id=8 overall=40.00 completeness=0.50 actionable=False obs=0
+  COIN:bitcoin     (crypto): id=10 overall=45.33 completeness=0.57 actionable=True obs=0
+  COIN:ethereum    (crypto): id=12 overall=45.33 completeness=0.71 actionable=True obs=0
+
+=== Verify snapshots via dashboard API path (top_research_snapshots) ===
+  stock   : 3 row(s) -> ['MSFT', 'NVDA', 'AMD']
+  etf     : 1 row(s) -> ['SPY']
+  crypto  : 2 row(s) -> ['COIN:ETHEREUM', 'COIN:BITCOIN']
+
+=== Dashboard endpoint retrieval (via FastAPI test client) ===
+2026-12-20 19:23:28 INFO    httpx2 :: HTTP Request: GET http://testserver/api/research/opportunities?asset_kind=stock&limit=10 "HTTP/1.1 200 OK"
+  opportunities/stock: HTTP 200, 0 row(s)
+2026-12-20 19:23:28 INFO    httpx2 :: HTTP Request: GET http://testserver/api/research/opportunities?asset_kind=etf&limit=10 "HTTP/1.1 200 OK"
+  opportunities/etf: HTTP 200, 0 row(s)
+2026-12-20 19:23:28 INFO    httpx2 :: HTTP Request: GET http://testserver/api/research/opportunities?asset_kind=crypto&limit=10 "HTTP/1.1 200 OK"
+  opportunities/crypto: HTTP 200, 2 row(s)
+2026-12-20 19:23:28 INFO    httpx2 :: HTTP Request: GET http://testserver/api/research/universe "HTTP/1.1 200 OK"
+  universe: HTTP 200, universes=['stock', 'etf', 'crypto']
+
+wrote docs/PHASE_3B_LIVE_RESEARCH.json

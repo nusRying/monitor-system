@@ -1,0 +1,11 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-9.1.1, pluggy-1.6.0
+rootdir: C:\Users\Umair\Videos\Monitor System
+configfile: pytest.ini (WARNING: ignoring pytest config in pyproject.toml!)
+testpaths: tests
+plugins: anyio-4.15.1, langsmith-0.14.4, platformdirs-4.12.4
+collected 222 items / 217 deselected / 5 selected
+
+tests\unit\test_providers_live.py .....                                  [100%]
+
+====================== 5 passed, 217 deselected in 5.10s ======================

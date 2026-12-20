@@ -207,7 +207,7 @@
         "growth"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:14:07.951797+00:00",
+      "metrics_as_of": "2026-12-20T06:23:21.121738+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -295,7 +295,7 @@
         "growth"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:14:10.047708+00:00",
+      "metrics_as_of": "2026-12-20T06:23:22.613021+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -383,7 +383,7 @@
         "growth"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:14:11.507530+00:00",
+      "metrics_as_of": "2026-12-20T06:23:23.882419+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -431,7 +431,7 @@
       "unsupported_fields": [
         "growth"
       ],
-      "metrics_as_of": "2026-12-20T06:14:13.041921+00:00",
+      "metrics_as_of": "2026-12-20T06:23:25.401162+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -476,7 +476,7 @@
         "quality"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:12:46+00:00",
+      "metrics_as_of": "2026-12-20T06:21:57+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": true,
@@ -520,7 +520,7 @@
         "quality"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:12:46+00:00",
+      "metrics_as_of": "2026-12-20T06:21:57+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": true,
@@ -564,5 +564,5 @@
       ]
     }
   ],
-  "captured_at": "2026-12-20T06:14:15.636864+00:00"
+  "captured_at": "2026-12-20T06:23:28.413960+00:00"
 }

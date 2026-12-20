@@ -1,0 +1,32 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-9.1.1, pluggy-1.6.0
+rootdir: C:\Users\Umair\Videos\Monitor System
+configfile: pytest.ini (WARNING: ignoring pytest config in pyproject.toml!)
+testpaths: tests
+plugins: anyio-4.15.1, langsmith-0.14.4, platformdirs-4.12.4
+collected 222 items / 5 deselected / 217 selected
+
+tests\unit\test_alerts.py ................                               [  7%]
+tests\unit\test_clean_import.py .                                        [  7%]
+tests\unit\test_dashboard.py ..................                          [ 16%]
+tests\unit\test_dispatcher.py .......                                    [ 19%]
+tests\unit\test_durable_scheduler_corrections.py ......                  [ 22%]
+tests\unit\test_phase3_regression.py ..............                      [ 28%]
+tests\unit\test_ranking_corrections.py ......                            [ 31%]
+tests\unit\test_rate_limiter.py .....                                    [ 33%]
+tests\unit\test_research_dashboard.py .......                            [ 36%]
+tests\unit\test_research_indicators.py ........                          [ 40%]
+tests\unit\test_research_lookahead.py ....                               [ 42%]
+tests\unit\test_research_news.py ....                                    [ 44%]
+tests\unit\test_research_providers.py ........                           [ 47%]
+tests\unit\test_research_reports.py ....                                 [ 49%]
+tests\unit\test_research_scanner.py ......                               [ 52%]
+tests\unit\test_research_scheduler.py .................                  [ 60%]
+tests\unit\test_research_scoring.py ..................                   [ 68%]
+tests\unit\test_sec_edgar_corrections.py ................                [ 76%]
+tests\unit\test_storage.py ..................                            [ 84%]
+tests\unit\test_temporal_scoring_corrections.py ............             [ 89%]
+tests\unit\test_types.py .........                                       [ 94%]
+tests\unit\test_worker.py .............                                  [100%]
+
+================ 217 passed, 5 deselected in 206.83s (0:03:26) ================
