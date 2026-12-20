@@ -190,15 +190,15 @@
         "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
       },
       "model_id": "equity-v2",
-      "model_score": 48.26,
+      "model_score": 53.75,
       "category_coverage": {
         "valuation": 0,
-        "quality": 3,
+        "quality": 4,
         "growth": 0,
         "momentum": 3,
         "risk": 2
       },
-      "data_completeness": 0.4444,
+      "data_completeness": 0.5,
       "is_actionable": false,
       "required_evidence_met": false,
       "is_stale": false,
@@ -207,7 +207,7 @@
         "growth"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:23:21.121738+00:00",
+      "metrics_as_of": "2026-12-20T16:46:18.066641+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -217,7 +217,7 @@
           "valuation",
           "growth"
         ],
-        "data_completeness": 0.4444,
+        "data_completeness": 0.5,
         "note": "actionable requires evidence_met AND not stale"
       },
       "snapshot_persisted_id": 2
@@ -278,15 +278,15 @@
         "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
       },
       "model_id": "equity-v2",
-      "model_score": 46.14,
+      "model_score": 45.23,
       "category_coverage": {
         "valuation": 0,
-        "quality": 4,
+        "quality": 5,
         "growth": 0,
         "momentum": 3,
         "risk": 2
       },
-      "data_completeness": 0.5,
+      "data_completeness": 0.5556,
       "is_actionable": false,
       "required_evidence_met": false,
       "is_stale": false,
@@ -295,7 +295,7 @@
         "growth"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:23:22.613021+00:00",
+      "metrics_as_of": "2026-12-20T16:46:19.688290+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -305,7 +305,7 @@
           "valuation",
           "growth"
         ],
-        "data_completeness": 0.5,
+        "data_completeness": 0.5556,
         "note": "actionable requires evidence_met AND not stale"
       },
       "snapshot_persisted_id": 4
@@ -366,34 +366,32 @@
         "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
       },
       "model_id": "equity-v2",
-      "model_score": 62.95,
+      "model_score": 56.83,
       "category_coverage": {
         "valuation": 0,
-        "quality": 2,
-        "growth": 0,
+        "quality": 5,
+        "growth": 2,
         "momentum": 3,
         "risk": 2
       },
-      "data_completeness": 0.3889,
+      "data_completeness": 0.6667,
       "is_actionable": false,
       "required_evidence_met": false,
       "is_stale": false,
       "missing_metrics": [
-        "valuation",
-        "growth"
+        "valuation"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:23:23.882419+00:00",
+      "metrics_as_of": "2026-12-20T16:46:21.033305+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
         "required_evidence_met": false,
         "is_stale": false,
         "missing_metrics": [
-          "valuation",
-          "growth"
+          "valuation"
         ],
-        "data_completeness": 0.3889,
+        "data_completeness": 0.6667,
         "note": "actionable requires evidence_met AND not stale"
       },
       "snapshot_persisted_id": 6
@@ -431,7 +429,7 @@
       "unsupported_fields": [
         "growth"
       ],
-      "metrics_as_of": "2026-12-20T06:23:25.401162+00:00",
+      "metrics_as_of": "2026-12-20T16:46:22.474947+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": false,
@@ -476,7 +474,7 @@
         "quality"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:21:57+00:00",
+      "metrics_as_of": "2026-12-20T16:44:54+00:00",
       "data_freshness_days": 0,
       "eligibility_reasons": {
         "is_actionable": true,
@@ -504,32 +502,32 @@
         "coingecko_endpoint": "https://api.coingecko.com/api/v3/"
       },
       "model_id": "crypto-v2",
-      "model_score": 45.33,
+      "model_score": 34.17,
       "category_coverage": {
-        "valuation": 1,
+        "valuation": 0,
         "quality": 0,
         "growth": 1,
         "momentum": 1,
         "risk": 2
       },
-      "data_completeness": 0.7143,
-      "is_actionable": true,
+      "data_completeness": 0.5714,
+      "is_actionable": false,
       "required_evidence_met": true,
-      "is_stale": false,
+      "is_stale": true,
       "missing_metrics": [
+        "valuation",
         "quality"
       ],
       "unsupported_fields": [],
-      "metrics_as_of": "2026-12-20T06:21:57+00:00",
-      "data_freshness_days": 0,
       "eligibility_reasons": {
-        "is_actionable": true,
+        "is_actionable": false,
         "required_evidence_met": true,
-        "is_stale": false,
+        "is_stale": true,
         "missing_metrics": [
+          "valuation",
           "quality"
         ],
-        "data_completeness": 0.7143,
+        "data_completeness": 0.5714,
         "note": "actionable requires evidence_met AND not stale"
       },
       "snapshot_persisted_id": 12
@@ -559,10 +557,10 @@
       "model_id": "crypto-v2",
       "count": 2,
       "symbols": [
-        "COIN:ETHEREUM",
-        "COIN:BITCOIN"
+        "COIN:BITCOIN",
+        "COIN:ETHEREUM"
       ]
     }
   ],
-  "captured_at": "2026-12-20T06:23:28.413960+00:00"
+  "captured_at": "2026-12-20T16:46:24.478149+00:00"
 }

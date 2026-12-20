@@ -1,0 +1,33 @@
+﻿conda : Traceback (most recent call last):
+At line:1 char:44
++ ... or System"; conda run -n amazon-research python -u scripts\live_demo. ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Traceback (most recent call last)::String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  File "C:\Users\Umair\Videos\Monitor System\scripts\live_demo.py", line 57, in <module>
+    df = p.get_history(sym, 'crypto', range_='1y', interval='1d')
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Umair\Videos\Monitor System\src\monitor\providers\coingecko.py", line 148, in get_history
+    resp = self._request(url, params=params, coin_id=coin_id, allow_404=True)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Umair\Videos\Monitor System\src\monitor\providers\coingecko.py", line 225, in _request
+    raise RateLimitedError(
+monitor.providers.base.RateLimitedError: CoinGecko rate-limited for bitcoin
+ERROR conda.cli.main_run:execute(148): `conda run python -u scripts\live_demo.py` failed. (See above for error)
+start
+env set
+cfg ok
+cache reset
+=== CIK resolution (live SEC www.sec.gov) ===
+2026-12-21 05:46:35 INFO    monitor.research.providers.sec_edgar :: sec.ticker_table.loaded size=10331
+  NVDA   -> 0001045810
+  AMD    -> 0000002488
+  MSFT   -> 0000789019
+  SPY    -> 0000884394
+
+=== Price history (Yahoo) ===
+  NVDA  : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=141.22 adjclose=no
+  AMD   : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=512.84 adjclose=no
+  MSFT  : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=452.15 adjclose=no
+  SPY   : bars=251 latest_ts=2026-12-18 14:30:00 latest_close=727.39 adjclose=no

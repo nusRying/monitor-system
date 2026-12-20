@@ -106,7 +106,7 @@ all_symbols = ['NVDA', 'AMD', 'MSFT', 'SPY', 'COIN:bitcoin', 'COIN:ethereum']
 for sym in all_symbols:
     kind = 'etf' if sym == 'SPY' else ('crypto' if sym.startswith('COIN:') else 'stock')
     try:
-        score, err, observations = scan_one(sym, kind, min_history_bars=200)
+        score, err, observations, indicators = scan_one(sym, kind, min_history_bars=200)
     except Exception as exc:
         evidence_table.append({'symbol': sym, 'kind': kind, 'error': repr(exc)})
         print(f'  {sym:16s}: EXC {exc}', flush=True)
