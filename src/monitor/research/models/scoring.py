@@ -249,16 +249,19 @@ class ResearchScore:
     asset_kind: str  # "stock" | "etf" | "crypto"
     model_id: str
     model_version: str
-    # Components.
+    # Components.  Phase 3B: ``None`` means the source metric was
+    # unavailable, NOT "the model gave a 0".  Persisted separately so
+    # the dashboard can render an explicit "missing" cell rather than
+    # a misleading zero.
     model_score: float  # 0-100 weighted across categories, exclusive
     # of the data-completeness discount.
-    valuation_score: float
-    quality_score: float
-    growth_score: float
-    momentum_score: float
-    risk_score: float
+    valuation_score: Optional[float]
+    quality_score: Optional[float]
+    growth_score: Optional[float]
+    momentum_score: Optional[float]
+    risk_score: Optional[float]
     # Evidence / completeness.
-    data_completeness: float  # 0-1 share of expected categories present
+    data_completeness: float  # 0-1 share of expected metrics present
     category_coverage: Dict[str, int]  # populated-metric count per category
     required_evidence_met: bool  # True iff mandatory categories populated
     is_stale: bool  # True if latest observation is older than allowed
@@ -270,6 +273,12 @@ class ResearchScore:
     negatives: List[str] = field(default_factory=list)
     risks: List[str] = field(default_factory=list)
     missing_metrics: List[str] = field(default_factory=list)
+    # Phase 3B: explicit list of fields the model did NOT compute
+    # (e.g. ETF ``growth_score`` is unsupported because no single
+    # growth rate is meaningful for an ETF wrapper).  Used by the
+    # dashboard so it can render "not modelled" rather than a fake
+    # zero.
+    unsupported_fields: List[str] = field(default_factory=list)
     metrics_as_of: Optional[datetime] = None
     data_freshness_days: Optional[int] = None
     # Original inputs the model saw (for audit).
@@ -282,21 +291,22 @@ class ResearchScore:
             "model_id": self.model_id,
             "model_version": self.model_version,
             "model_score": round(self.model_score, 2),
-            "valuation_score": round(self.valuation_score, 2),
-            "quality_score": round(self.quality_score, 2),
-            "growth_score": round(self.growth_score, 2),
-            "momentum_score": round(self.momentum_score, 2),
-            "risk_score": round(self.risk_score, 2),
+            "valuation_score": round(self.valuation_score, 2) if self.valuation_score is not None else None,
+            "quality_score": round(self.quality_score, 2) if self.quality_score is not None else None,
+            "growth_score": round(self.growth_score, 2) if self.growth_score is not None else None,
+            "momentum_score": round(self.momentum_score, 2) if self.momentum_score is not None else None,
+            "risk_score": round(self.risk_score, 2) if self.risk_score is not None else None,
             "data_completeness": round(self.data_completeness, 4),
             "category_coverage": dict(self.category_coverage),
-            "required_evidence_met": self.required_evidence_met,
-            "is_stale": self.is_stale,
-            "is_actionable": self.is_actionable,
+            "required_evidence_met": bool(self.required_evidence_met),
+            "is_stale": bool(self.is_stale),
+            "is_actionable": bool(self.is_actionable),
             "rationale": dict(self.rationale),
             "positives": list(self.positives),
             "negatives": list(self.negatives),
             "risks": list(self.risks),
             "missing_metrics": list(self.missing_metrics),
+            "unsupported_fields": list(self.unsupported_fields),
             "metrics_as_of": self.metrics_as_of.isoformat() if self.metrics_as_of else None,
             "data_freshness_days": self.data_freshness_days,
             "raw_inputs": dict(self.raw_inputs),
@@ -826,7 +836,21 @@ def score_equity(
         model_score = 0.0
 
     expected_categories = len(weights)
-    completeness = total_categories / expected_categories
+    # Phase 3B: data_completeness is the *metric-level* fraction, not
+    # the *category-level* fraction.  A category with one metric
+    # populated contributes 1/(expected_metrics_in_that_category)
+    # rather than 1/expected_categories; the maximum across all
+    # categories is bounded to 1.0.
+    expected_metric_counts = {
+        "valuation": 4,  # trailing_pe, price_to_book, price_to_sales, earnings_yield
+        "quality": 5,    # gross_margin, operating_margin, roe, debt_to_equity, free_cash_flow
+        "growth": 3,      # revenue_yoy, earnings_yoy, fcf_yoy
+        "momentum": 3,    # return_3m, return_1y, rsi_14
+        "risk": 3,        # volatility_30d, max_drawdown, beta
+    }
+    populated_metrics = sum(cat_counts[k] for k in expected_metric_counts)
+    total_expected_metrics = sum(expected_metric_counts[k] for k in weights if k in expected_metric_counts)
+    completeness = populated_metrics / max(1, total_expected_metrics)
 
     evidence_met = _evidence_met(cat_counts, EQUITY_MANDATORY, total_categories)
     is_stale = _is_stale(inputs, EQUITY_MANDATORY, now=now)
@@ -892,11 +916,11 @@ def score_equity(
         model_id=EQUITY_MODEL_VERSION,
         model_version=MODEL_VERSION,
         model_score=model_score,
-        valuation_score=val if val is not None else 0.0,
-        quality_score=qual if qual is not None else 0.0,
-        growth_score=growth if growth is not None else 0.0,
-        momentum_score=mom if mom is not None else 0.0,
-        risk_score=risk if risk is not None else 0.0,
+        valuation_score=val,
+        quality_score=qual,
+        growth_score=growth,
+        momentum_score=mom,
+        risk_score=risk,
         data_completeness=completeness,
         category_coverage=cat_counts,
         required_evidence_met=evidence_met,
@@ -937,8 +961,15 @@ def score_etf(
         ) / total_weights
     else:
         model_score = 0.0
-    expected_categories = len(weights)
-    completeness = total_categories / expected_categories
+    expected_metric_counts = {
+        "valuation": 2,  # expense_ratio, aum
+        "quality": 1,    # tracking_error
+        "momentum": 2,  # return_3m, return_1y
+        "risk": 1,        # volatility_30d
+    }
+    populated_metrics = sum(cat_counts[k] for k in expected_metric_counts)
+    total_expected_metrics = sum(expected_metric_counts[k] for k in weights if k in expected_metric_counts)
+    completeness = populated_metrics / max(1, total_expected_metrics)
     evidence_met = _evidence_met(cat_counts, ETF_MANDATORY, total_categories)
     is_stale = _is_stale(inputs, ETF_MANDATORY, now=now)
     is_actionable = evidence_met and not is_stale and total_categories >= ETF_MANDATORY["min_categories_with_data"]
@@ -973,17 +1004,22 @@ def score_etf(
         "return_1y": inputs.return_1y,
         "volatility_30d": inputs.volatility_30d,
     }
+    # Phase 3B: surface the unsupported fields explicitly.  ETF growth
+    # is not modelled (no single growth rate for a wrapper); if the
+    # upstream is missing a sub-score we surface "not modelled" in
+    # addition to the missing-metrics list.
+    unsupported = ["growth"]
     return ResearchScore(
         symbol=symbol,
         asset_kind="etf",
         model_id=ETF_MODEL_VERSION,
         model_version=MODEL_VERSION,
         model_score=model_score,
-        valuation_score=val if val is not None else 0.0,
-        quality_score=qual if qual is not None else 0.0,
-        growth_score=0.0,
-        momentum_score=mom if mom is not None else 0.0,
-        risk_score=risk if risk is not None else 0.0,
+        valuation_score=val,
+        quality_score=qual,
+        growth_score=None,
+        momentum_score=mom,
+        risk_score=risk,
         data_completeness=completeness,
         category_coverage=cat_counts,
         required_evidence_met=evidence_met,
@@ -994,6 +1030,7 @@ def score_etf(
         negatives=negatives,
         risks=_base_risks("etf"),
         missing_metrics=missing,
+        unsupported_fields=unsupported,
         metrics_as_of=inputs.metrics_as_of,
         data_freshness_days=_freshness_days(inputs, now=now),
         raw_inputs=raw_inputs,
@@ -1031,8 +1068,16 @@ def score_crypto(
         ) / total_weights
     else:
         model_score = 0.0
-    expected_categories = len(weights)
-    completeness = total_categories / expected_categories
+    expected_metric_counts = {
+        "valuation": 1,  # market_cap_rank
+        "quality": 1,    # developer_activity_score
+        "growth": 2,    # return_3m, return_1y
+        "momentum": 1,  # return_3m
+        "risk": 2,      # volatility_30d, max_drawdown
+    }
+    populated_metrics = sum(cat_counts[k] for k in expected_metric_counts)
+    total_expected_metrics = sum(expected_metric_counts[k] for k in weights if k in expected_metric_counts)
+    completeness = populated_metrics / max(1, total_expected_metrics)
     evidence_met = _evidence_met(cat_counts, CRYPTO_MANDATORY, total_categories)
     is_stale = _is_stale(inputs, CRYPTO_MANDATORY, now=now)
     is_actionable = evidence_met and not is_stale and total_categories >= CRYPTO_MANDATORY["min_categories_with_data"]
@@ -1075,11 +1120,11 @@ def score_crypto(
         model_id=CRYPTO_MODEL_VERSION,
         model_version=MODEL_VERSION,
         model_score=model_score,
-        valuation_score=val if val is not None else 0.0,
-        quality_score=qual if qual is not None else 0.0,
-        growth_score=growth if growth is not None else 0.0,
-        momentum_score=mom if mom is not None else 0.0,
-        risk_score=risk if risk is not None else 0.0,
+        valuation_score=val,
+        quality_score=qual,
+        growth_score=growth,
+        momentum_score=mom,
+        risk_score=risk,
         data_completeness=completeness,
         category_coverage=cat_counts,
         required_evidence_met=evidence_met,

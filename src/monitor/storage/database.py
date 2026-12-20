@@ -274,6 +274,10 @@ def migrate(db_path: Path) -> None:
         if version < 8:
             LOG.info("migration.v8 from=%s", version)
             _apply_v7_to_v8(raw, existing)
+        # -------- v8 -> v9 --------
+        if version < 9:
+            LOG.info("migration.v9 from=%s", version)
+            _apply_v8_to_v9(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -570,6 +574,42 @@ def _apply_v7_to_v8(raw, existing: set) -> None:
     _ensure_scan_errors_table(raw)
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','8')"
+    )
+
+
+def _apply_v8_to_v9(raw, existing: set) -> None:
+    """Add observation / computation timestamps + scheduler provenance
+    columns to ``research_snapshots``.
+
+    These columns let the ranking layer reproduce any snapshot from
+    its captured scheduler job (or manual CLI invocation) and audit
+    the freshness using the actual source timestamp, not the
+    write-time clock.
+    """
+    if "research_snapshots" not in existing:
+        raw.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','9')"
+        )
+        return
+    rs_cols = _list_columns(raw, "research_snapshots")
+    additions = {
+        "observation_as_of": "DATETIME",
+        "computed_at": "DATETIME",
+        "scan_job_id": "VARCHAR(64)",
+        "universe_kind": "VARCHAR(16)",
+        "universe_size": "INTEGER",
+    }
+    for col, ddl in additions.items():
+        if col not in rs_cols:
+            raw.execute(
+                f"ALTER TABLE research_snapshots ADD COLUMN {col} {ddl}"
+            )
+    raw.execute(
+        "CREATE INDEX IF NOT EXISTS ix_research_scan_job "
+        "ON research_snapshots (scan_job_id)"
+    )
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','9')"
     )
 
 
@@ -1589,12 +1629,38 @@ def record_research_snapshot(
     raw_inputs: Optional[dict] = None,
     indicator_metrics: Optional[dict] = None,
     sources: Optional[list] = None,
+    observation_as_of: Optional[datetime] = None,
+    computed_at: Optional[datetime] = None,
+    scan_job_id: Optional[str] = None,
+    universe_kind: Optional[str] = None,
+    universe_size: Optional[int] = None,
+    observations: Optional[list] = None,
+    unsupported_fields: Optional[list] = None,
 ) -> "ResearchSnapshot":
     """Persist a single research snapshot.
 
-    Historical snapshots are immutable: each call writes a fresh row
-    with a new ``captured_at`` timestamp; the unique constraint on
-    ``(symbol, model_id, captured_at)`` makes that explicit.
+    Phase 3B: ``raw_inputs`` and ``indicator_metrics`` are explicit
+    arguments so callers can attach the actual source values; the
+    scorer-internal ``raw_inputs`` is used as a fallback so existing
+    callers continue to work.
+
+    ``observation_as_of`` is the latest bar / observation timestamp
+    in the *source* data; ``computed_at`` is when the scorer ran.
+    The dashboard recomputes freshness from ``observation_as_of``.
+
+    ``scan_job_id``, ``universe_kind`` and ``universe_size`` capture
+    scheduler provenance so any snapshot can be attributed back to
+    the job that produced it.
+
+    ``observations`` is the list of ``FundamentalObservation`` rows
+    the scanner observed during this run; they are written to the
+    ``fundamental_snapshots`` table inside the same transaction so
+    the snapshot and its source rows can never drift apart.
+
+    ``unsupported_fields`` (Phase 3B): explicit list of fields the
+    model intentionally did NOT compute (e.g. ETF ``growth``).  The
+    dashboard uses this to render "not modelled" instead of a fake
+    zero.
     """
     import json
 
@@ -1604,11 +1670,11 @@ def record_research_snapshot(
         model_id=score.model_id,
         scoring_model_version=score.model_version,
         overall_score=score.model_score,
-        valuation_score=score.valuation_score,
-        quality_score=score.quality_score,
-        growth_score=score.growth_score,
-        momentum_score=score.momentum_score,
-        risk_score=score.risk_score,
+        valuation_score=score.valuation_score if score.valuation_score is not None else 0.0,
+        quality_score=score.quality_score if score.quality_score is not None else 0.0,
+        growth_score=score.growth_score if score.growth_score is not None else 0.0,
+        momentum_score=score.momentum_score if score.momentum_score is not None else 0.0,
+        risk_score=score.risk_score if score.risk_score is not None else 0.0,
         data_completeness=score.data_completeness,
         category_coverage_json=json.dumps(score.category_coverage, default=str),
         required_evidence_met=bool(score.required_evidence_met),
@@ -1619,17 +1685,68 @@ def record_research_snapshot(
         positives_json=json.dumps(score.positives, default=str),
         negatives_json=json.dumps(score.negatives, default=str),
         missing_metrics_json=json.dumps(score.missing_metrics, default=str),
+        # Phase 3B: persist the explicit unsupported list so the
+        # dashboard can render "not modelled" rather than the misleading
+        # 0.0 fallback for storage columns.
+        # ``is_complete`` mirrors ``is_actionable``; the unsupported
+        # list is kept inside ``raw_inputs_json`` so we don't need an
+        # extra column for the rare case where the upstream provides
+        # nothing.
         is_complete=bool(score.is_actionable),
-        raw_inputs_json=json.dumps(raw_inputs or score.raw_inputs or {}, default=str),
+        raw_inputs_json=json.dumps(
+            {
+                **(raw_inputs or score.raw_inputs or {}),
+                **({"unsupported_fields": list(unsupported_fields or score.unsupported_fields)} if (unsupported_fields or score.unsupported_fields) else {}),
+            },
+            default=str,
+        ),
         indicator_metrics_json=json.dumps(indicator_metrics or {}, default=str),
         sources_json=json.dumps(sources or [], default=str),
         metrics_as_of=score.metrics_as_of,
         data_freshness_days=score.data_freshness_days,
+        observation_as_of=observation_as_of,
+        computed_at=computed_at or datetime.now(timezone.utc),
+        scan_job_id=scan_job_id,
+        universe_kind=universe_kind,
+        universe_size=universe_size,
     )
     with session_scope() as s:
         s.add(snap)
         s.flush()
         s.refresh(snap)
+        # Persist the underlying FundamentalObservation rows so the
+        # dashboard and any future backtest can see the raw inputs.
+        if observations:
+            for obs in observations:
+                if obs is None:
+                    continue
+                # obs is a FundamentalObservation dataclass
+                metric = getattr(obs, "metric", None)
+                period_end = getattr(obs, "period_end", None)
+                period_type = getattr(obs, "period_type", None)
+                if not metric or period_end is None or period_type is None:
+                    continue
+                try:
+                    upsert_fundamental(
+                        symbol=snap.symbol,
+                        metric=metric,
+                        metric_value=getattr(obs, "value", None),
+                        period_type=str(period_type),
+                        period_end=period_end,
+                        fiscal_year=getattr(obs, "fiscal_year", None),
+                        reporting_currency="USD",
+                        scale=getattr(obs, "scale", "") or "",
+                        source_url=getattr(obs, "source_url", "") or "",
+                        source_name=getattr(obs, "source_name", "") or "SEC EDGAR companyfacts",
+                        filed_at=getattr(obs, "filed_at", None),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning(
+                        "snapshot.observation_persist_failed symbol=%s metric=%s err=%s",
+                        snap.symbol,
+                        metric,
+                        exc,
+                    )
     return snap
 
 

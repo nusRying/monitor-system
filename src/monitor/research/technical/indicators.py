@@ -54,6 +54,12 @@ class IndicatorSet:
     volume_trend_30d: Optional[str] = None  # "increasing" / "decreasing" / "stable"
     support_estimate: Optional[float] = None
     resistance_estimate: Optional[float] = None
+    # Phase 3B: separate the *observation* timestamp (the latest bar
+    # in the source data) from the *computation* timestamp (when this
+    # indicator set was produced).  Freshness is computed from the
+    # observation timestamp so a delayed upstream does not silently
+    # appear fresh.
+    observation_as_of: Optional[datetime] = None
     computed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> dict:
@@ -84,6 +90,11 @@ class IndicatorSet:
             "volume_trend_30d": self.volume_trend_30d,
             "support_estimate": self.support_estimate,
             "resistance_estimate": self.resistance_estimate,
+            "observation_as_of": (
+                self.observation_as_of.isoformat()
+                if self.observation_as_of
+                else None
+            ),
             "computed_at": self.computed_at.isoformat(),
         }
 
@@ -150,13 +161,24 @@ def _return_pct(close: pd.Series, bars_back: int) -> Optional[float]:
     return _safe_float((last - prev) / prev * 100.0)
 
 
-def _volatility(close: pd.Series, window: int = 30) -> Optional[float]:
+def _volatility(
+    close: pd.Series,
+    window: int = 30,
+    *,
+    trading_days_per_year: int = 252,
+) -> Optional[float]:
+    """Annualised volatility.
+
+    Default ``trading_days_per_year=252`` matches the equity /
+    ETF convention.  Crypto callers should pass ``trading_days_per_year=365``
+    to use the calendar-day convention the supervisor requested.
+    """
     if len(close) < window:
         return None
     rets = close.pct_change().tail(window).dropna()
     if rets.empty:
         return None
-    return _safe_float(rets.std() * math.sqrt(252))
+    return _safe_float(rets.std() * math.sqrt(trading_days_per_year))
 
 
 def _max_drawdown(close: pd.Series) -> Optional[float]:
@@ -207,65 +229,148 @@ def _support_resistance(
     return _safe_float(window.min()), _safe_float(window.max())
 
 
+def _drop_future_rows(close: pd.Series) -> pd.Series:
+    """Drop rows whose index is in the future.
+
+    Phase 3B invariant: a future observation is a bug, not an
+    opportunity to clamp the age to zero.  We surface it by dropping
+    the row entirely so any downstream return / volatility / SMA
+    only sees the *actual* past series.
+    """
+    if close.empty:
+        return close
+    now = pd.Timestamp.now(tz=timezone.utc)
+    if getattr(close.index, "tz", None) is None:
+        idx = close.index.tz_localize(timezone.utc)
+        aligned = close.set_axis(idx)
+    else:
+        aligned = close
+    return aligned[aligned.index <= now]
+
+
 def compute_indicators(
     symbol: str,
     df: pd.DataFrame,
     *,
     timeframe: str = "1d",
+    asset_kind: Optional[str] = None,
+    as_of: Optional[datetime] = None,
+    use_adjusted: bool = True,
 ) -> IndicatorSet:
-    """Compute the full ``IndicatorSet`` for ``df`` (a price history
-    DataFrame with a ``close`` column). Missing data leaves the
-    corresponding field as ``None``.
+    """Compute the full ``IndicatorSet`` for ``df``.
+
+    Phase 3B invariants:
+
+    - **Adjusted prices preferred** when ``use_adjusted=True`` and the
+      input carries an ``adjclose`` column (Yahoo / many providers).
+      Equity historical returns MUST be computed from the adjusted
+      series so dividend / split adjustments do not silently
+      contaminate the return values.
+    - **Future observations dropped**.  ``_drop_future_rows`` removes
+      any bar whose index is later than the current UTC clock.  We do
+      not clamp the age to zero; we treat it as missing.
+    - **Freshness from the source.**  ``observation_as_of`` is set to
+      the *latest bar's* timestamp in the (post-drop) series; the
+      downstream ranking helpers compare that to the caller's
+      ``now`` rather than the write-time ``captured_at``.
+    - **Calendar-day convention for crypto**.  When
+      ``asset_kind == "crypto"`` the volatility annualisation uses
+      365 days so it reflects the 24/7 market.  Equity / ETF keep the
+      252 trading-day convention.
+    - **``as_of`` filter** (optional).  Only bars with index
+      ``<= as_of`` are kept.  This is the back-test primitive: a
+      ranking requested "as of" 2024-06-30 must not see a bar
+      timestamped 2024-07-15.
     """
     if df is None or df.empty or "close" not in df.columns:
-        return IndicatorSet(symbol=symbol, timeframe=timeframe, bars=0)
+        return IndicatorSet(
+            symbol=symbol,
+            timeframe=timeframe,
+            bars=0,
+        )
 
-    close = df["close"].astype(float)
-    volume = df["volume"].astype(float) if "volume" in df.columns else pd.Series(dtype=float)
-    bars = int(len(close))
+    raw_close = df["close"].astype(float)
+    volume = (
+        df["volume"].astype(float) if "volume" in df.columns else pd.Series(dtype=float)
+    )
+    bars = int(len(raw_close))
 
-    high = df["high"].astype(float) if "high" in df.columns else close
-    low = df["low"].astype(float) if "low" in df.columns else close
+    # Phase 3B: prefer adjusted prices when available so historical
+    # returns are not contaminated by splits / dividends.
+    if (
+        use_adjusted
+        and "adjclose" in df.columns
+        and not df["adjclose"].isna().all()
+    ):
+        raw_close = df["adjclose"].astype(float)
 
-    sma_20 = _sma(close, 20)
-    sma_50 = _sma(close, 50)
-    sma_200 = _sma(close, 200)
-    ema_12 = _ema(close, 12)
-    ema_26 = _ema(close, 26)
-    rsi_14 = _rsi(close, 14)
-    macd, macd_signal, macd_hist = _macd(close)
+    high = df["high"].astype(float) if "high" in df.columns else raw_close
+    low = df["low"].astype(float) if "low" in df.columns else raw_close
 
-    return_1d = _return_pct(close, 1)
-    return_1w = _return_pct(close, 5)
-    return_1m = _return_pct(close, 21)
-    return_3m = _return_pct(close, 63)
-    return_1y = _return_pct(close, 252)
-    if len(close) > 0:
-        from datetime import datetime as _dt
+    # Phase 3B: drop future-observed rows so freshness is honest.
+    raw_close = _drop_future_rows(raw_close)
+    if raw_close.empty:
+        return IndicatorSet(
+            symbol=symbol,
+            timeframe=timeframe,
+            bars=0,
+        )
+
+    # Phase 3B: ``as_of`` filter.
+    if as_of is not None:
+        cutoff = pd.Timestamp(as_of.astimezone(timezone.utc) if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc))
+        raw_close = raw_close[raw_close.index <= cutoff]
+        if raw_close.empty:
+            return IndicatorSet(
+                symbol=symbol,
+                timeframe=timeframe,
+                bars=0,
+                observation_as_of=as_of,
+            )
+
+    observation_as_of = (
+        raw_close.index.max().to_pydatetime() if len(raw_close) else None
+    )
+    bars = int(len(raw_close))
+
+    sma_20 = _sma(raw_close, 20)
+    sma_50 = _sma(raw_close, 50)
+    sma_200 = _sma(raw_close, 200)
+    ema_12 = _ema(raw_close, 12)
+    ema_26 = _ema(raw_close, 26)
+    rsi_14 = _rsi(raw_close, 14)
+    macd, macd_signal, macd_hist = _macd(raw_close)
+
+    return_1d = _return_pct(raw_close, 1)
+    return_1w = _return_pct(raw_close, 5)
+    return_1m = _return_pct(raw_close, 21)
+    return_3m = _return_pct(raw_close, 63)
+    return_1y = _return_pct(raw_close, 252)
+    return_ytd: Optional[float] = None
+    if len(raw_close) > 0:
         try:
-            first_ts = df.index[-len(close)]
-            if isinstance(first_ts, _dt):
-                year_start = _dt(first_ts.year, 1, 1, tzinfo=first_ts.tzinfo)
-                ytd_close = close.loc[close.index >= year_start]
+            first_ts = raw_close.index[-len(raw_close)]
+            if isinstance(first_ts, pd.Timestamp):
+                year_start = pd.Timestamp(
+                    year=first_ts.year, month=1, day=1, tz=first_ts.tz
+                )
+                ytd_close = raw_close[raw_close.index >= year_start]
                 if len(ytd_close) > 1:
                     first_price = float(ytd_close.iloc[0])
                     last_price = float(ytd_close.iloc[-1])
-                    return_ytd: Optional[float] = (
+                    return_ytd = (
                         (last_price - first_price) / first_price * 100.0
                         if first_price
                         else None
                     )
-                else:
-                    return_ytd = None
-            else:
-                return_ytd = None
         except Exception:  # noqa: BLE001
             return_ytd = None
-    else:
-        return_ytd = None
 
-    volatility_30d = _volatility(close, 30)
-    max_drawdown = _max_drawdown(close)
+    # Phase 3B: crypto uses calendar-day annualisation (365); equity
+    # and ETF use the 252 trading-day convention.
+    trading_days = 365 if (asset_kind or "").lower() == "crypto" else 252
+    volatility_30d = _volatility(raw_close, 30, trading_days_per_year=trading_days)
+    max_drawdown = _max_drawdown(raw_close)
     high_52w_max, low_52w_min = (
         _extrema(high.tail(252))[0],
         _extrema(low.tail(252))[1],
@@ -273,10 +378,12 @@ def compute_indicators(
     fifty_two_week_high = high_52w_max
     fifty_two_week_low = low_52w_min
     distance_from_52w_high: Optional[float] = None
-    if fifty_two_week_high and fifty_two_week_high > 0 and len(close):
-        distance_from_52w_high = (close.iloc[-1] - fifty_two_week_high) / fifty_two_week_high * 100.0
+    if fifty_two_week_high and fifty_two_week_high > 0 and len(raw_close):
+        distance_from_52w_high = (
+            (raw_close.iloc[-1] - fifty_two_week_high) / fifty_two_week_high * 100.0
+        )
 
-    support_estimate, resistance_estimate = _support_resistance(close)
+    support_estimate, resistance_estimate = _support_resistance(raw_close)
     volume_trend_30d = _volume_trend(volume, 30)
 
     return IndicatorSet(
@@ -306,6 +413,7 @@ def compute_indicators(
         volume_trend_30d=volume_trend_30d,
         support_estimate=support_estimate,
         resistance_estimate=resistance_estimate,
+        observation_as_of=observation_as_of,
     )
 
 

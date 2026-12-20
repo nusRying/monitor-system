@@ -41,7 +41,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 class Base(DeclarativeBase):
@@ -359,6 +359,14 @@ class ResearchSnapshot(Base):
     sources_json: Mapped[str] = mapped_column(Text, default="[]")
     metrics_as_of: Mapped[Optional[datetime]] = mapped_column(DateTime)
     data_freshness_days: Mapped[Optional[int]] = mapped_column(Integer)
+    # Phase 3B: explicit observation vs computation timestamps +
+    # persistent job / universe provenance so every row can be
+    # reproduced and attributed to a specific scheduler / manual run.
+    observation_as_of: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    computed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    scan_job_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    universe_kind: Mapped[Optional[str]] = mapped_column(String(16))
+    universe_size: Mapped[Optional[int]] = mapped_column(Integer)
     captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False, index=True)
 
     def to_dict(self) -> dict:
@@ -379,11 +387,11 @@ class ResearchSnapshot(Base):
             "model_id": self.model_id,
             "scoring_model_version": self.scoring_model_version,
             "overall_score": round(self.overall_score, 4),
-            "valuation_score": round(self.valuation_score, 4),
-            "quality_score": round(self.quality_score, 4),
-            "growth_score": round(self.growth_score, 4),
-            "momentum_score": round(self.momentum_score, 4),
-            "risk_score": round(self.risk_score, 4),
+            "valuation_score": round(self.valuation_score, 4) if self.valuation_score is not None else None,
+            "quality_score": round(self.quality_score, 4) if self.quality_score is not None else None,
+            "growth_score": round(self.growth_score, 4) if self.growth_score is not None else None,
+            "momentum_score": round(self.momentum_score, 4) if self.momentum_score is not None else None,
+            "risk_score": round(self.risk_score, 4) if self.risk_score is not None else None,
             "data_completeness": round(self.data_completeness, 4),
             "category_coverage": _load(self.category_coverage_json),
             "required_evidence_met": bool(self.required_evidence_met),
@@ -400,6 +408,11 @@ class ResearchSnapshot(Base):
             "sources": _load(self.sources_json),
             "metrics_as_of": self.metrics_as_of.isoformat() if self.metrics_as_of else None,
             "data_freshness_days": self.data_freshness_days,
+            "observation_as_of": self.observation_as_of.isoformat() if self.observation_as_of else None,
+            "computed_at": self.computed_at.isoformat() if self.computed_at else None,
+            "scan_job_id": self.scan_job_id,
+            "universe_kind": self.universe_kind,
+            "universe_size": self.universe_size,
             "captured_at": self.captured_at.isoformat() if self.captured_at else None,
         }
 

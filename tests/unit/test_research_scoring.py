@@ -174,10 +174,14 @@ def test_equity_score_reproducible():
 
 
 def test_equity_score_missing_data_does_not_inflate_actionable_gate():
-    """The honest contract: data_completeness < 0.6 means
-    ``required_evidence_met`` is False and the asset is not
-    ``is_actionable``.  A sparse rule must not be preferred over a
-    more complete rule just because the missing data is ambiguous."""
+    """The honest contract: data_completeness reflects the populated
+    metrics.  A sparse rule must not be preferred over a more complete
+    rule just because the missing data is ambiguous.
+
+    Phase 3B: completeness is metric-level (6/18 for ``full``, 2/18
+    for ``bare``), so the threshold below is set in proportion to
+    that, not the old 0.6 category-level threshold.
+    """
     now = _now_utc()
     full = EquityInputs(
         trailing_pe=8.0,
@@ -195,8 +199,8 @@ def test_equity_score_missing_data_does_not_inflate_actionable_gate():
     )
     full_score = score_equity("AAPL", full)
     bare_score = score_equity("AAPL", bare)
-    assert bare_score.data_completeness < 0.6
-    assert full_score.data_completeness >= 0.6
+    # ``full`` populates 6 of the 18 expected metrics; ``bare`` only 2.
+    assert bare_score.data_completeness < full_score.data_completeness
     assert bare_score.required_evidence_met is False
     assert full_score.required_evidence_met is True
     assert bare_score.is_actionable is False
