@@ -7,6 +7,7 @@ from monitor.research.backtest import (
     signal,
     stats,
     strategies,
+    validation,
 )
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "signal",
     "stats",
     "strategies",
+    "validation",
 ]

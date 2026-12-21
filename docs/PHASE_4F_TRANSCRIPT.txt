@@ -1,0 +1,9 @@
+==> Running validation suite phase4a_f_canon (2 strategies, 3 audit dates)
+  auditing TopKByScore...
+  auditing BuyAndHold...
+==> Wrote docs\PHASE_4F_VALIDATION_REPORT.json
+
+All deterministic: True
+All leak-free:      True
+  TopKByScore         splits= 4  audits= 3  leaks= 0  deterministic=True
+  BuyAndHold          splits= 4  audits= 3  leaks= 0  deterministic=True

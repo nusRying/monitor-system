@@ -1,0 +1,1346 @@
+{
+  "run_name": "phase4a_f_canon",
+  "audit_dates": [
+    "2025-01-15T00:00:00+00:00",
+    "2025-08-31T00:00:00+00:00",
+    "2026-04-16T00:00:00+00:00"
+  ],
+  "strategies": [
+    "TopKByScore",
+    "BuyAndHold"
+  ],
+  "per_strategy": {
+    "TopKByScore": {
+      "walk_forward": {
+        "splits": [
+          {
+            "split": {
+              "label": "split_000",
+              "train_start": "2025-01-15T00:00:00+00:00",
+              "train_end": "2025-07-13T00:00:00+00:00",
+              "test_start": "2025-07-14T00:00:00+00:00",
+              "test_end": "2025-09-11T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 11531.677131013168,
+            "total_return": 0.1278115987113475,
+            "cagr": 1.0036008918815345,
+            "sharpe": 3.298091272282111,
+            "max_drawdown": -0.031365567553510165,
+            "volatility": 0.21845212251728993,
+            "hit_rate": 0.6666666666666666,
+            "best_period": 0.062320934008600615,
+            "worst_period": -0.031365567553510276
+          },
+          {
+            "split": {
+              "label": "split_001",
+              "train_start": "2025-03-16T00:00:00+00:00",
+              "train_end": "2025-09-11T00:00:00+00:00",
+              "test_start": "2025-09-12T00:00:00+00:00",
+              "test_end": "2025-11-10T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 10106.519273166292,
+            "total_return": 0.01965156385560718,
+            "cagr": 0.11900637949097281,
+            "sharpe": 0.9129790690186218,
+            "max_drawdown": -0.021036606263820534,
+            "volatility": 0.13163204165849038,
+            "hit_rate": 0.4444444444444444,
+            "best_period": 0.03801900497955679,
+            "worst_period": -0.021036606263820534
+          },
+          {
+            "split": {
+              "label": "split_002",
+              "train_start": "2025-05-15T00:00:00+00:00",
+              "train_end": "2025-11-10T00:00:00+00:00",
+              "test_start": "2025-11-11T00:00:00+00:00",
+              "test_end": "2026-01-09T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 10590.051054348169,
+            "total_return": 0.03915576211235172,
+            "cagr": 0.24846706369430538,
+            "sharpe": 1.0019258823159924,
+            "max_drawdown": -0.05601276151670287,
+            "volatility": 0.24822201517568385,
+            "hit_rate": 0.3333333333333333,
+            "best_period": 0.08935097014555149,
+            "worst_period": -0.035640963104333845
+          },
+          {
+            "split": {
+              "label": "split_003",
+              "train_start": "2025-07-14T00:00:00+00:00",
+              "train_end": "2026-01-09T00:00:00+00:00",
+              "test_start": "2026-01-10T00:00:00+00:00",
+              "test_end": "2026-03-10T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 9673.312587986373,
+            "total_return": -0.039787997110632856,
+            "cagr": -0.20910068719522035,
+            "sharpe": -1.5059327397755136,
+            "max_drawdown": -0.04580855164881237,
+            "volatility": 0.14877423243036603,
+            "hit_rate": 0.5555555555555556,
+            "best_period": 0.01247652916651476,
+            "worst_period": -0.04580855164881237
+          }
+        ],
+        "aggregate": {
+          "n_splits": 4,
+          "cagr_mean": 0.2904934119678981,
+          "sharpe_mean": 0.9267658709603029,
+          "max_drawdown_worst": -0.05601276151670287
+        },
+        "n_splits": 4
+      },
+      "leakage": {
+        "n_audits": 3,
+        "n_findings": 42,
+        "n_leaks": 0,
+        "findings": [
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AVGO",
+            "score_before": 88.53918890418046,
+            "score_after": 88.53918890418046,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "GOOGL",
+            "score_before": 82.41704996874518,
+            "score_after": 82.41704996874518,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JPM",
+            "score_before": 80.32775932214514,
+            "score_after": 80.32775932214514,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "META",
+            "score_before": 76.51355108772611,
+            "score_after": 76.51355108772611,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AAPL",
+            "score_before": 75.3235827094443,
+            "score_after": 75.3235827094443,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "MSFT",
+            "score_before": 74.94593125844308,
+            "score_after": 74.94593125844308,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "NVDA",
+            "score_before": 73.54111159805122,
+            "score_after": 73.54111159805122,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "UNH",
+            "score_before": 72.58462252566144,
+            "score_after": 72.58462252566144,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JNJ",
+            "score_before": 69.0558805318916,
+            "score_after": 69.0558805318916,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMZN",
+            "score_before": 66.51773514795,
+            "score_after": 66.51773514795,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "LLY",
+            "score_before": 65.64239033608898,
+            "score_after": 65.64239033608898,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "TSM",
+            "score_before": 57.45146231014719,
+            "score_after": 57.45146231014719,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "XOM",
+            "score_before": 40.933198981128726,
+            "score_after": 40.933198981128726,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMD",
+            "score_before": 24.67734987103377,
+            "score_after": 24.67734987103377,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "NVDA",
+            "score_before": 89.44904402498679,
+            "score_after": 89.44904402498679,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "GOOGL",
+            "score_before": 86.9861409258497,
+            "score_after": 86.9861409258497,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AVGO",
+            "score_before": 86.42644806263118,
+            "score_after": 86.42644806263118,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AAPL",
+            "score_before": 82.78939316287756,
+            "score_after": 82.78939316287756,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JPM",
+            "score_before": 82.08712375525272,
+            "score_after": 82.08712375525272,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JNJ",
+            "score_before": 82.07428339190844,
+            "score_after": 82.07428339190844,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "META",
+            "score_before": 82.04335382386688,
+            "score_after": 82.04335382386688,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "MSFT",
+            "score_before": 80.03193354809747,
+            "score_after": 80.03193354809747,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "UNH",
+            "score_before": 76.31827222657829,
+            "score_after": 76.31827222657829,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "LLY",
+            "score_before": 74.6549970896042,
+            "score_after": 74.6549970896042,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMD",
+            "score_before": 67.1853833434744,
+            "score_after": 67.1853833434744,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "TSM",
+            "score_before": 40.96187315599293,
+            "score_after": 40.96187315599293,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "XOM",
+            "score_before": 37.11021383484382,
+            "score_after": 37.11021383484382,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMZN",
+            "score_before": 37.10093559727991,
+            "score_after": 37.10093559727991,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AVGO",
+            "score_before": 82.82753395238592,
+            "score_after": 82.82753395238592,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JNJ",
+            "score_before": 79.34940798096422,
+            "score_after": 79.34940798096422,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "META",
+            "score_before": 79.08988646064614,
+            "score_after": 79.08988646064614,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "NVDA",
+            "score_before": 78.15958082667312,
+            "score_after": 78.15958082667312,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AAPL",
+            "score_before": 76.59172795258257,
+            "score_after": 76.59172795258257,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "GOOGL",
+            "score_before": 75.65208190904059,
+            "score_after": 75.65208190904059,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JPM",
+            "score_before": 74.46161530998343,
+            "score_after": 74.46161530998343,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "UNH",
+            "score_before": 71.32552450288065,
+            "score_after": 71.32552450288065,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "MSFT",
+            "score_before": 70.02474465937375,
+            "score_after": 70.02474465937375,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "LLY",
+            "score_before": 68.80718002290214,
+            "score_after": 68.80718002290214,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMD",
+            "score_before": 56.62513100887631,
+            "score_after": 56.62513100887631,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "XOM",
+            "score_before": 45.197664707000065,
+            "score_after": 45.197664707000065,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "TSM",
+            "score_before": 42.39696610766013,
+            "score_after": 42.39696610766013,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMZN",
+            "score_before": 39.66643035552249,
+            "score_after": 39.66643035552249,
+            "diff": 0.0,
+            "leak_detected": false
+          }
+        ]
+      },
+      "determinism": {
+        "identical": true,
+        "run_a_returns_hash": "5499ad0d7a6a61e94601680434981dfd8fe01b8c680745f3517c2d4a4deea3b1",
+        "run_b_returns_hash": "5499ad0d7a6a61e94601680434981dfd8fe01b8c680745f3517c2d4a4deea3b1",
+        "run_a_final_mv": 11655.526587803854,
+        "run_b_final_mv": 11655.526587803854,
+        "n_periods": 66
+      },
+      "summary": {
+        "n_splits": 4,
+        "n_audits": 3,
+        "n_leaks": 0,
+        "deterministic": true
+      }
+    },
+    "BuyAndHold": {
+      "walk_forward": {
+        "splits": [
+          {
+            "split": {
+              "label": "split_000",
+              "train_start": "2025-01-15T00:00:00+00:00",
+              "train_end": "2025-07-13T00:00:00+00:00",
+              "test_start": "2025-07-14T00:00:00+00:00",
+              "test_end": "2025-09-11T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 10492.909069103427,
+            "total_return": 0.06444204672596232,
+            "cagr": 0.4345147309134907,
+            "sharpe": 2.5707595520347795,
+            "max_drawdown": -0.02362012500336741,
+            "volatility": 0.14438286984895635,
+            "hit_rate": 0.6666666666666666,
+            "best_period": 0.05195928568922992,
+            "worst_period": -0.02362012500336741
+          },
+          {
+            "split": {
+              "label": "split_001",
+              "train_start": "2025-03-16T00:00:00+00:00",
+              "train_end": "2025-09-11T00:00:00+00:00",
+              "test_start": "2025-09-12T00:00:00+00:00",
+              "test_end": "2025-11-10T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 10587.899006080414,
+            "total_return": 0.06028459252682272,
+            "cagr": 0.40244316339096886,
+            "sharpe": 3.6831574792184867,
+            "max_drawdown": -0.014164419036183595,
+            "volatility": 0.09316738102097065,
+            "hit_rate": 0.5555555555555556,
+            "best_period": 0.02348505243659127,
+            "worst_period": -0.010269183972960949
+          },
+          {
+            "split": {
+              "label": "split_002",
+              "train_start": "2025-05-15T00:00:00+00:00",
+              "train_end": "2025-11-10T00:00:00+00:00",
+              "test_start": "2025-11-11T00:00:00+00:00",
+              "test_end": "2026-01-09T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 9895.802234475897,
+            "total_return": -0.0007186512476407003,
+            "cagr": -0.004145085238457802,
+            "sharpe": -0.03573125334251103,
+            "max_drawdown": -0.01535427726835814,
+            "volatility": 0.06455773383473888,
+            "hit_rate": 0.3333333333333333,
+            "best_period": 0.014122318765807274,
+            "worst_period": -0.010621595999494415
+          },
+          {
+            "split": {
+              "label": "split_003",
+              "train_start": "2025-07-14T00:00:00+00:00",
+              "train_end": "2026-01-09T00:00:00+00:00",
+              "test_start": "2026-01-10T00:00:00+00:00",
+              "test_end": "2026-03-10T00:00:00+00:00"
+            },
+            "n_periods": 9,
+            "final_mv": 9946.323083367997,
+            "total_return": -0.012391034917647481,
+            "cagr": -0.06950622989106581,
+            "sharpe": -0.5269767089493793,
+            "max_drawdown": -0.03321661026639333,
+            "volatility": 0.12368325227838393,
+            "hit_rate": 0.3333333333333333,
+            "best_period": 0.02325578116688387,
+            "worst_period": -0.02818286101822265
+          }
+        ],
+        "aggregate": {
+          "n_splits": 4,
+          "cagr_mean": 0.19082664479373398,
+          "sharpe_mean": 1.422802267240344,
+          "max_drawdown_worst": -0.03321661026639333
+        },
+        "n_splits": 4
+      },
+      "leakage": {
+        "n_audits": 3,
+        "n_findings": 81,
+        "n_leaks": 0,
+        "findings": [
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "SPY",
+            "score_before": 1.0,
+            "score_after": 1.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AAPL",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "AGG",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMD",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMZN",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AVGO",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:binancecoin",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:bitcoin",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:cardano",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:ethereum",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:solana",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "DIA",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "GOOGL",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "IWM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JNJ",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JPM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "LLY",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "META",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "MSFT",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "NVDA",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "QQQ",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "TSM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "UNH",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "VOO",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "VTI",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "XLK",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-01-15T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "XOM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "SPY",
+            "score_before": 1.0,
+            "score_after": 1.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AAPL",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "AGG",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMD",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMZN",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AVGO",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:binancecoin",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:bitcoin",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:cardano",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:ethereum",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:solana",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "DIA",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "GOOGL",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "IWM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JNJ",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JPM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "LLY",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "META",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "MSFT",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "NVDA",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "QQQ",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "TSM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "UNH",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "VOO",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "VTI",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "XLK",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2025-08-31T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "XOM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "SPY",
+            "score_before": 1.0,
+            "score_after": 1.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AAPL",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "AGG",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMD",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AMZN",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "AVGO",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:binancecoin",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:bitcoin",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:cardano",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:ethereum",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "crypto",
+            "asset": "COIN:solana",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "DIA",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "GOOGL",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "IWM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JNJ",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "JPM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "LLY",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "META",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "MSFT",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "NVDA",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "QQQ",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "TSM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "UNH",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "VOO",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "VTI",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "etf",
+            "asset": "XLK",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          },
+          {
+            "audit_date": "2026-04-16T00:00:00+00:00",
+            "asset_kind": "stock",
+            "asset": "XOM",
+            "score_before": 0.0,
+            "score_after": 0.0,
+            "diff": 0.0,
+            "leak_detected": false
+          }
+        ]
+      },
+      "determinism": {
+        "identical": true,
+        "run_a_returns_hash": "e1c2090d837a53a94bdff030b3c84867dbdc22a7c0e2835a70f120ad971c8bf1",
+        "run_b_returns_hash": "e1c2090d837a53a94bdff030b3c84867dbdc22a7c0e2835a70f120ad971c8bf1",
+        "run_a_final_mv": 11423.360007215395,
+        "run_b_final_mv": 11423.360007215395,
+        "n_periods": 66
+      },
+      "summary": {
+        "n_splits": 4,
+        "n_audits": 3,
+        "n_leaks": 0,
+        "deterministic": true
+      }
+    }
+  },
+  "summary": {
+    "all_deterministic": true,
+    "all_leak_free": true,
+    "n_strategies": 2
+  }
+}
