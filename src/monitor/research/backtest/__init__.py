@@ -5,6 +5,7 @@ from monitor.research.backtest import (
     portfolio,
     runner,
     signal,
+    stats,
     strategies,
 )
 
@@ -14,5 +15,6 @@ __all__ = [
     "portfolio",
     "runner",
     "signal",
+    "stats",
     "strategies",
 ]

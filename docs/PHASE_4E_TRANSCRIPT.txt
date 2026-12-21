@@ -1,0 +1,16 @@
+==> Running multi-window comparison phase4a_e_canon: 6 strategies x 4 windows (2024-06-01 -> 2026-12-01)
+==> Wrote docs\PHASE_4E_MULTIWINDOW_REPORT.json
+
+  Strategy             CAGR avg   CAGR std  Sharpe avg  Sharpe std  MaxDD worst     n
+  BuyAndHold             13.01%     3.97%       1.160       0.495      -16.33%     4
+  EqualWeightUniverse     29.33%    22.89%       1.024       0.784      -20.48%     4
+  Momentum3M              6.59%    18.21%       0.453       0.720      -32.49%     4
+  Random                 19.82%    42.72%       0.845       1.429      -31.64%     4
+  RiskParity              1.94%     5.49%       0.306       0.475      -18.72%     4
+  TopKByScore            12.08%     9.02%       0.616       0.433      -20.78%     4
+
+Deflated Sharpe (n_trials=24):
+  observed    = 2.692
+  expected_max under null = 1.980
+  deflated    = 0.712
+  P(signal)   = 0.960

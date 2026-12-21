@@ -32,7 +32,11 @@ from sqlalchemy.orm import sessionmaker
 from monitor.research.backtest import event_loop, metrics, signal
 from monitor.research.backtest.event_loop import BacktestResult
 from monitor.research.backtest.portfolio import PortfolioState
-from monitor.research.backtest.strategies import Strategy, Universe
+from monitor.research.backtest.strategies import (
+    BuyAndHoldBenchmark,
+    Strategy,
+    Universe,
+)
 from monitor.storage import database as db
 from monitor.storage.models import (
     Base,
@@ -438,4 +442,140 @@ def run_comparison(
         transaction_cost_bps=transaction_cost_bps,
         rows=rows,
         ranking=[r["strategy"] for r in ranked],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage E: multi-window comparison + significance
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class WindowSpec:
+    """One window in a multi-window comparison."""
+    label: str
+    start: datetime
+    end: datetime
+
+
+@dataclass
+class MultiWindowRun:
+    """Result of a multi-window significance comparison."""
+    run_name: str
+    windows: List[WindowSpec]
+    per_window_returns: Dict[str, Dict[str, List[float]]]
+    per_window_metrics: Dict[str, Dict[str, Dict[str, float]]]
+    aggregate: Dict[str, Dict[str, float]]
+    paired_bootstrap: Dict[str, Dict[str, "stats.BootstrapCI"]]
+    paired_t_test: Dict[str, Dict[str, "stats.PairedTTest"]]
+    deflated_sharpe: Dict[str, float]
+
+
+def run_comparison_windows(
+    *,
+    name: str,
+    strategies: Sequence[Strategy],
+    universe: Universe,
+    windows: Sequence[WindowSpec],
+    baseline: Optional[Strategy] = None,
+    frequency: str = "weekly",
+    target_count: int = 5,
+    initial_cash: float = 10000.0,
+    transaction_cost_bps: float = 10.0,
+    seed: Optional[int] = None,
+    n_bootstrap: int = 1000,
+    bootstrap_seed: int = 42,
+) -> MultiWindowRun:
+    """Run every strategy across every window and compute significance
+    statistics against the baseline (default = BuyAndHold SPY).
+
+    The deflated Sharpe is computed across all (strategy, window)
+    pairs so the multiple-testing correction reflects the total
+    search space.
+    """
+    from monitor.research.backtest import stats
+
+    if baseline is None:
+        baseline = BuyAndHoldBenchmark(symbol="SPY", asset_kind="etf")
+    seen_names = {s.name for s in strategies}
+    if baseline.name not in seen_names:
+        all_strats = list(strategies) + [baseline]
+    else:
+        all_strats = list(strategies)
+
+    per_window_returns: Dict[str, Dict[str, List[float]]] = {}
+    for strat in all_strats:
+        per_window_returns[strat.name] = {}
+        for window in windows:
+            result = event_loop.run_event_loop(
+                strategy=strat,
+                universe=universe,
+                start=window.start,
+                end=window.end,
+                frequency=frequency,
+                target_count=target_count,
+                initial_cash=initial_cash,
+                transaction_cost_bps=transaction_cost_bps,
+            )
+            per_window_returns[strat.name][window.label] = result.returns
+
+    per_window_metrics: Dict[str, Dict[str, Dict[str, float]]] = {}
+    for strat in all_strats:
+        per_window_metrics[strat.name] = {}
+        for window in windows:
+            from monitor.research.backtest import metrics
+            m = metrics.compute_metrics(
+                per_window_returns[strat.name][window.label],
+                periods_per_year=event_loop.periods_per_year(frequency),
+            )
+            per_window_metrics[strat.name][window.label] = m.as_dict()
+
+    aggregate = stats.multi_window_summary(
+        per_window_returns,
+        periods_per_year=event_loop.periods_per_year(frequency),
+        labels={w.label: w.start.isoformat() for w in windows},
+    )
+
+    paired_bootstrap: Dict[str, Dict[str, stats.BootstrapCI]] = {baseline.name: {}}
+    paired_t_test: Dict[str, Dict[str, stats.PairedTTest]] = {baseline.name: {}}
+    baseline_returns_by_window = per_window_returns[baseline.name]
+    for strat in strategies:
+        sa_concat: List[float] = []
+        sb_concat: List[float] = []
+        for window in windows:
+            sa = per_window_returns[strat.name][window.label]
+            sb = baseline_returns_by_window[window.label]
+            n = min(len(sa), len(sb))
+            sa_concat.extend(sa[:n])
+            sb_concat.extend(sb[:n])
+        if len(sa_concat) < 5:
+            continue
+        paired_bootstrap[baseline.name][strat.name] = stats.paired_bootstrap_diff(
+            sa_concat, sb_concat,
+            metric="sharpe", n_bootstrap=n_bootstrap, seed=bootstrap_seed,
+            periods_per_year=event_loop.periods_per_year(frequency),
+        )
+        paired_t_test[baseline.name][strat.name] = stats.paired_t_test(
+            sa_concat, sb_concat,
+        )
+
+    all_sharpes = []
+    for strat in all_strats:
+        for window in windows:
+            all_sharpes.append(per_window_metrics[strat.name][window.label]["sharpe"])
+    deflated = stats.deflated_sharpe(
+        all_sharpes,
+        n_trials=len(all_sharpes),
+        periods_per_year=event_loop.periods_per_year(frequency),
+    )
+
+    return MultiWindowRun(
+        run_name=name,
+        windows=list(windows),
+        per_window_returns=per_window_returns,
+        per_window_metrics=per_window_metrics,
+        aggregate=aggregate,
+        paired_bootstrap=paired_bootstrap,
+        paired_t_test=paired_t_test,
+        deflated_sharpe=deflated,
     )
