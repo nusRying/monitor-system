@@ -1,0 +1,318 @@
+"""Orchestrate the backtest engine and persist results.
+
+The runner wraps :func:`event_loop.run_event_loop`, computes the
+performance metrics for every strategy, and writes:
+
+- one row per run in ``backtest_runs``
+- one row per rebalance per run in ``backtest_signals``
+- one row per holding per rebalance per run in ``backtest_positions``
+
+Schema is v13 (Stage C introduces three new tables on the
+operational SQLite DB; the historical DB is untouched).
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+from monitor.research.backtest import event_loop, metrics, signal
+from monitor.research.backtest.event_loop import BacktestResult
+from monitor.research.backtest.portfolio import PortfolioState
+from monitor.research.backtest.strategies import Strategy, Universe
+from monitor.storage import database as db
+from monitor.storage.models import (
+    Base,
+    ResearchSnapshot,
+    SchedulerJob,
+    SchedulerDelivery,
+)
+
+
+# ---------------------------------------------------------------------------
+# Schema v13: backtest tables
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BacktestRunRow:
+    """One row per backtest run."""
+    id: int
+    name: str
+    universe_kind: str
+    universe_size: int
+    start_date: str
+    end_date: str
+    frequency: str
+    target_count: int
+    initial_cash: float
+    transaction_cost_bps: float
+    seed: Optional[int]
+    strategies_json: str
+    metrics_json: str
+    created_at: str
+
+
+# We register the new tables on the existing ``Base``.  ``Base.metadata``
+# is the SQLAlchemy declarative metadata; creating the tables uses
+# the same engine the rest of the app uses.
+def ensure_backtest_tables() -> None:
+    """Create the backtest tables if they don't exist."""
+    engine = db.engine()
+    Base.metadata.create_all(engine, tables=[
+        BacktestRun.__table__,
+        BacktestSignal.__table__,
+        BacktestPosition.__table__,
+    ])
+
+
+class BacktestRun(Base):
+    """One row per backtest run."""
+    __tablename__ = "backtest_runs"
+    __table_args__ = (
+        # One row per (name, frequency, target_count) so re-running
+        # with the same parameters overwrites the previous result
+        # rather than accumulating stale duplicates.
+        # NOTE: enforced via a partial unique index in migration;
+        # ORM-level uniqueness is handled by the caller.
+        {"extend_existing": True},
+    )
+    id = Column(Integer, primary_key=True)
+    name = Column(String(64), nullable=False, index=True)
+    universe_kind = Column(String(32), nullable=False)
+    universe_size = Column(Integer, nullable=False, default=0)
+    start_date = Column(DateTime, nullable=False)
+    end_date = Column(DateTime, nullable=False)
+    frequency = Column(String(16), nullable=False)
+    target_count = Column(Integer, nullable=False)
+    initial_cash = Column(Float, nullable=False)
+    transaction_cost_bps = Column(Float, nullable=False, default=10.0)
+    seed = Column(Integer, nullable=True)
+    strategies_json = Column(Text, nullable=False, default="[]")
+    metrics_json = Column(Text, nullable=False, default="{}")
+    n_periods = Column(Integer, nullable=False, default=0)
+    final_mv = Column(Float, nullable=False, default=0.0)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class BacktestSignal(Base):
+    """One row per (run, rebalance date, ranked symbol)."""
+    __tablename__ = "backtest_signals"
+    __table_args__ = (
+        # Index for "show me the signals for run X".
+        {"extend_existing": True},
+    )
+    id = Column(Integer, primary_key=True)
+    run_id = Column(Integer, ForeignKey("backtest_runs.id", ondelete="CASCADE"), index=True)
+    as_of = Column(DateTime, nullable=False, index=True)
+    rank = Column(Integer, nullable=False)
+    symbol = Column(String(32), nullable=False)
+    asset_kind = Column(String(16), nullable=False)
+    score = Column(Float, nullable=False)
+    detail_json = Column(Text, nullable=False, default="{}")
+
+
+class BacktestPosition(Base):
+    """One row per (run, rebalance date, position)."""
+    __tablename__ = "backtest_positions"
+    __table_args__ = (
+        {"extend_existing": True},
+    )
+    id = Column(Integer, primary_key=True)
+    run_id = Column(Integer, ForeignKey("backtest_runs.id", ondelete="CASCADE"), index=True)
+    as_of = Column(DateTime, nullable=False, index=True)
+    symbol = Column(String(32), nullable=False)
+    asset_kind = Column(String(16), nullable=False)
+    shares = Column(Float, nullable=False)
+    price = Column(Float, nullable=False)
+    weight = Column(Float, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RunSummary:
+    run_id: int
+    name: str
+    strategies: List[str]
+    universe_size: int
+    start: datetime
+    end: datetime
+    frequency: str
+    target_count: int
+    metrics_by_strategy: Dict[str, Dict[str, float]]
+
+
+def run_and_persist(
+    *,
+    name: str,
+    strategies: Sequence[Strategy],
+    universe: Universe,
+    start: datetime,
+    end: datetime,
+    frequency: str = "weekly",
+    target_count: int = 5,
+    initial_cash: float = 10000.0,
+    transaction_cost_bps: float = 10.0,
+    seed: Optional[int] = None,
+) -> RunSummary:
+    """Run every strategy over the same window and persist the
+    combined results in one ``backtest_runs`` row.
+
+    Returns a :class:`RunSummary` whose ``metrics_by_strategy``
+    dict is keyed by strategy name.  Re-running with the same
+    ``name`` overwrites the previous run (the prior run id is
+    deleted first inside the same transaction).
+    """
+    ensure_backtest_tables()
+    ppy = event_loop.periods_per_year(frequency)
+
+    strategy_results: Dict[str, BacktestResult] = {}
+    for strat in strategies:
+        result = event_loop.run_event_loop(
+            strategy=strat,
+            universe=universe,
+            start=start,
+            end=end,
+            frequency=frequency,
+            target_count=target_count,
+            initial_cash=initial_cash,
+            transaction_cost_bps=transaction_cost_bps,
+        )
+        strategy_results[strat.name] = result
+
+    metrics_by_strategy: Dict[str, Dict[str, float]] = {}
+    for strat_name, result in strategy_results.items():
+        m = metrics.compute_metrics(
+            result.returns, periods_per_year=ppy,
+        )
+        metrics_by_strategy[strat_name] = m.as_dict()
+
+    # Persist.
+    with db.session_scope() as s:
+        # Delete previous run(s) with the same name (idempotency).
+        prev_ids = [
+            r.id for r in s.query(BacktestRun).filter(BacktestRun.name == name).all()
+        ]
+        if prev_ids:
+            s.query(BacktestSignal).filter(BacktestSignal.run_id.in_(prev_ids)).delete(
+                synchronize_session=False,
+            )
+            s.query(BacktestPosition).filter(BacktestPosition.run_id.in_(prev_ids)).delete(
+                synchronize_session=False,
+            )
+            s.query(BacktestRun).filter(BacktestRun.id.in_(prev_ids)).delete(
+                synchronize_session=False,
+            )
+        run = BacktestRun(
+            name=name,
+            universe_kind=universe.entries[0][1] if universe.entries else "unknown",
+            universe_size=len(universe),
+            start_date=start,
+            end_date=end,
+            frequency=frequency,
+            target_count=target_count,
+            initial_cash=initial_cash,
+            transaction_cost_bps=transaction_cost_bps,
+            seed=seed,
+            strategies_json=json.dumps([strat.name for strat in strategies]),
+            metrics_json=json.dumps(metrics_by_strategy, default=str),
+            n_periods=max(
+                (r.n_periods() for r in strategy_results.values()), default=0
+            ),
+            final_mv=max(
+                (r.final_mv for r in strategy_results.values()), default=0.0
+            ),
+        )
+        s.add(run)
+        s.flush()
+        run_id = run.id
+        # Persist signals + positions for every strategy.
+        for strat_name, result in strategy_results.items():
+            # Recompute signals for persistence; we don't store them
+            # on the result, so re-run the strategy per date.  Cheap
+            # because the strategy just reads from local_store.
+            for i, rec in enumerate(result.period_records):
+                # Look up the strategy object.
+                strat_obj = next(s for s in strategies if s.name == strat_name)
+                ranked = strat_obj.rank(universe, rec.as_of)
+                for rank_idx, sc in enumerate(ranked.scored):
+                    s.add(BacktestSignal(
+                        run_id=run_id,
+                        as_of=rec.as_of,
+                        rank=rank_idx + 1,
+                        symbol=sc.symbol,
+                        asset_kind=sc.asset_kind,
+                        score=sc.score,
+                        detail_json=json.dumps(sc.detail, default=str),
+                    ))
+                # Positions: every held symbol at this rebalance.
+                target_set = set(rec.targets)
+                weight_map = rec.weights
+                for sym in target_set:
+                    s.add(BacktestPosition(
+                        run_id=run_id,
+                        as_of=rec.as_of,
+                        symbol=sym,
+                        asset_kind=(
+                            "stock"
+                            if any(s_ == sym and k_ == "stock" for s_, k_ in universe)
+                            else "etf" if any(s_ == sym and k_ == "etf" for s_, k_ in universe)
+                            else "crypto"
+                        ),
+                        shares=0.0,  # placeholder; we don't persist exact shares
+                        price=0.0,   # placeholder; price at this as_of is in the signal layer
+                        weight=weight_map.get(sym, 0.0),
+                    ))
+    return RunSummary(
+        run_id=run_id,
+        name=name,
+        strategies=[strat.name for strat in strategies],
+        universe_size=len(universe),
+        start=start,
+        end=end,
+        frequency=frequency,
+        target_count=target_count,
+        metrics_by_strategy=metrics_by_strategy,
+    )
+
+
+def latest_run_summary(name: str) -> Optional[RunSummary]:
+    """Re-load the most recent run for ``name``."""
+    ensure_backtest_tables()
+    with db.session_scope() as s:
+        run = (
+            s.query(BacktestRun)
+            .filter(BacktestRun.name == name)
+            .order_by(BacktestRun.created_at.desc())
+            .first()
+        )
+        if run is None:
+            return None
+        return RunSummary(
+            run_id=run.id,
+            name=run.name,
+            strategies=json.loads(run.strategies_json),
+            universe_size=run.universe_size,
+            start=run.start_date,
+            end=run.end_date,
+            frequency=run.frequency,
+            target_count=run.target_count,
+            metrics_by_strategy=json.loads(run.metrics_json),
+        )

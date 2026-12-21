@@ -1,0 +1,9 @@
+﻿==> Running backtest phase4a_canon_5 with 4 strategies over 5 symbols from 2024-06-01 to 2026-12-01
+2026-12-21 21:24:03 INFO    monitor.storage.database :: migration.backup created=C:\Users\Umair\Videos\Monitor System\data\monitor.sqlite.backup-20261221T082403Z size=241664
+2026-12-21 21:24:03 INFO    monitor.storage.database :: migration.v13 from=12
+2026-12-21 21:24:03 INFO    monitor.storage.database :: migration.done final_version=13
+==> Wrote docs\PHASE_4C_BACKTEST_REPORT.json
+  TopKByScore     CAGR=  23.49%  Sharpe= 0.80  maxDD= -31.03%  hit= 58.8%  n=131
+  Momentum3M      CAGR=  30.65%  Sharpe= 0.93  maxDD= -29.06%  hit= 54.2%  n=131
+  Random          CAGR=  41.83%  Sharpe= 1.21  maxDD= -31.02%  hit= 59.5%  n=131
+  BuyAndHold      CAGR=  38.23%  Sharpe= 0.96  maxDD= -34.44%  hit= 56.5%  n=131

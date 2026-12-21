@@ -292,6 +292,10 @@ def migrate(db_path: Path) -> None:
         if version < 12:
             LOG.info("migration.v12 from=%s", version)
             _apply_v11_to_v12(raw, existing)
+        # -------- v12 -> v13 --------
+        if version < 13:
+            LOG.info("migration.v13 from=%s", version)
+            _apply_v12_to_v13(raw, existing)
 
         LOG.info("migration.done final_version=%s", SCHEMA_VERSION)
     finally:
@@ -733,6 +737,70 @@ def _apply_v11_to_v12(raw, existing: set) -> None:
     )
     raw.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','12')"
+    )
+
+
+def _apply_v12_to_v13(raw, existing: set) -> None:
+    """Add the backtest tables: ``backtest_runs``, ``backtest_signals``,
+    ``backtest_positions``.
+
+    Phase 4A Stage C: persistence layer for the backtesting engine.
+    The schema is created via SQL DDL so the migration runs even on
+    pre-existing databases that lack the ORM declarative bindings.
+    """
+    ddl = [
+        """
+        CREATE TABLE IF NOT EXISTS backtest_runs (
+            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            name                 VARCHAR(64) NOT NULL,
+            universe_kind        VARCHAR(32) NOT NULL,
+            universe_size        INTEGER NOT NULL DEFAULT 0,
+            start_date           DATETIME NOT NULL,
+            end_date             DATETIME NOT NULL,
+            frequency            VARCHAR(16) NOT NULL,
+            target_count         INTEGER NOT NULL,
+            initial_cash         FLOAT NOT NULL,
+            transaction_cost_bps FLOAT NOT NULL DEFAULT 10.0,
+            seed                 INTEGER,
+            strategies_json      TEXT NOT NULL DEFAULT '[]',
+            metrics_json         TEXT NOT NULL DEFAULT '{}',
+            n_periods            INTEGER NOT NULL DEFAULT 0,
+            final_mv             FLOAT NOT NULL DEFAULT 0.0,
+            created_at           DATETIME NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_backtest_runs_name ON backtest_runs (name, created_at)",
+        """
+        CREATE TABLE IF NOT EXISTS backtest_signals (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id       INTEGER NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
+            as_of        DATETIME NOT NULL,
+            rank         INTEGER NOT NULL,
+            symbol       VARCHAR(32) NOT NULL,
+            asset_kind   VARCHAR(16) NOT NULL,
+            score        FLOAT NOT NULL,
+            detail_json  TEXT NOT NULL DEFAULT '{}'
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_backtest_signals_run ON backtest_signals (run_id, as_of)",
+        """
+        CREATE TABLE IF NOT EXISTS backtest_positions (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id       INTEGER NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
+            as_of        DATETIME NOT NULL,
+            symbol       VARCHAR(32) NOT NULL,
+            asset_kind   VARCHAR(16) NOT NULL,
+            shares       FLOAT NOT NULL,
+            price        FLOAT NOT NULL,
+            weight       FLOAT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_backtest_positions_run ON backtest_positions (run_id, as_of)",
+    ]
+    for stmt in ddl:
+        raw.execute(stmt)
+    raw.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version','13')"
     )
 
 

@@ -1,0 +1,61 @@
+{
+  "run_id": 1,
+  "run_name": "phase4a_canon_5",
+  "strategies": [
+    "TopKByScore",
+    "Momentum3M",
+    "Random",
+    "BuyAndHold"
+  ],
+  "universe_size": 5,
+  "start": "2024-06-01T00:00:00+00:00",
+  "end": "2026-12-01T00:00:00+00:00",
+  "frequency": "weekly",
+  "target_count": 3,
+  "metrics_by_strategy": {
+    "TopKByScore": {
+      "total_return": 0.7016053753680147,
+      "cagr": 0.23491943917207636,
+      "sharpe": 0.799867086704195,
+      "max_drawdown": -0.31028698822045586,
+      "volatility": 0.332129656772007,
+      "n_periods": 131,
+      "hit_rate": 0.5877862595419847,
+      "best_period": 0.11248699201707768,
+      "worst_period": -0.11173508405583188
+    },
+    "Momentum3M": {
+      "total_return": 0.9610833242121017,
+      "cagr": 0.3064876266066867,
+      "sharpe": 0.9289994112539316,
+      "max_drawdown": -0.2905967413378644,
+      "volatility": 0.3557393468426686,
+      "n_periods": 131,
+      "hit_rate": 0.5419847328244275,
+      "best_period": 0.11248699201707768,
+      "worst_period": -0.1343731634849067
+    },
+    "Random": {
+      "total_return": 1.411744483085105,
+      "cagr": 0.41829017272992974,
+      "sharpe": 1.2055664902104666,
+      "max_drawdown": -0.310207218189544,
+      "volatility": 0.3373983336667766,
+      "n_periods": 131,
+      "hit_rate": 0.5954198473282443,
+      "best_period": 0.1372545564292429,
+      "worst_period": -0.14450664380272038
+    },
+    "BuyAndHold": {
+      "total_return": 1.2605719082898172,
+      "cagr": 0.38231094866054827,
+      "sharpe": 0.9578870948255707,
+      "max_drawdown": -0.34437838160126677,
+      "volatility": 0.4392085462471862,
+      "n_periods": 131,
+      "hit_rate": 0.5648854961832062,
+      "best_period": 0.17178564165392562,
+      "worst_period": -0.1856080785715295
+    }
+  }
+}
