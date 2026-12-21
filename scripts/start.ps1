@@ -3,16 +3,25 @@
 # amazon-research Conda environment.
 #
 # Usage:
-#   .\scripts\start.ps1            # background worker + dashboard
-#   .\scripts\start.ps1 -Once      # single round + exit
+#   .\scripts\start.ps1                                # background worker + dashboard
+#   .\scripts\start.ps1 -Once                          # single round + exit
 #   .\scripts\start.ps1 -WorkerOnly
 #   .\scripts\start.ps1 -ServerOnly
+#   .\scripts\start.ps1 -WithResearchScheduler        # Phase 4A durable scheduler
+#
+# The worker is launched via ``python -m monitor.worker`` so it does
+# not require a console-script entry point that may or may not be
+# installed.  The scheduler flag is forwarded verbatim to the worker
+# module; ``monitor.worker`` exposes ``--with-research-scheduler``
+# which starts the Phase 3B / Phase 4A durable scheduler inside the
+# worker process.
 
 [CmdletBinding()]
 param(
     [switch]$Once,
     [switch]$WorkerOnly,
-    [switch]$ServerOnly
+    [switch]$ServerOnly,
+    [switch]$WithResearchScheduler
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,9 +38,10 @@ if (-not $WorkerOnly) {
 }
 
 if (-not $ServerOnly) {
-    Write-Host "==> launching worker"
-    $workerArgs = @("run", "-n", $envName, "monitor-worker")
+    Write-Host "==> launching worker (with_research_scheduler=$WithResearchScheduler, once=$Once)"
+    $workerArgs = @("run", "-n", $envName, "python", "-m", "monitor.worker")
     if ($Once) { $workerArgs += "--once" }
+    if ($WithResearchScheduler) { $workerArgs += "--with-research-scheduler" }
     $worker = Start-Process -FilePath "conda" `
         -ArgumentList $workerArgs `
         -PassThru -NoNewWindow

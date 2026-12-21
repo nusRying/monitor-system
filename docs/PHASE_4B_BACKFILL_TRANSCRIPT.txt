@@ -1,0 +1,20 @@
+﻿2026-12-21 19:17:27 INFO    monitor.research.providers.sec_edgar :: sec.ticker_table.loaded_from_disk size=10331
+==> Backfilling 10 assets
+2026-12-21 19:17:28 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=NVDA provider=yahoo dataset=1 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:30 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=NVDA cik=0001045810 dataset=2 obs=695 err=None
+2026-12-21 19:17:31 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AMD provider=yahoo dataset=3 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:32 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=AMD cik=0000002488 dataset=4 obs=452 err=None
+2026-12-21 19:17:33 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=MSFT provider=yahoo dataset=5 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:36 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=MSFT cik=0000789019 dataset=6 obs=567 err=None
+2026-12-21 19:17:36 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=GOOGL provider=yahoo dataset=7 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:39 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=GOOGL cik=0001652044 dataset=8 obs=389 err=None
+2026-12-21 19:17:40 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AVGO provider=yahoo dataset=9 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:42 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=AVGO cik=0001730168 dataset=10 obs=127 err=None
+2026-12-21 19:17:43 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=TSM provider=yahoo dataset=11 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:44 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=TSM cik=0001046179 dataset=12 obs=0 err=None
+2026-12-21 19:17:45 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=SPY provider=yahoo dataset=13 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:47 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=QQQ provider=yahoo dataset=14 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 19:17:48 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:bitcoin provider=coingecko dataset=15 bars=180 start=2026-11-21 08:00:00 end=2026-12-21 04:00:00
+2026-12-21 19:17:48 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:ethereum provider=coingecko dataset=16 bars=180 start=2026-11-21 08:00:00 end=2026-12-21 04:00:00
+==> Wrote coverage report to C:\Users\Umair\Videos\Monitor System\docs\PHASE_4B_BACKFILL_REPORT.json
+==> Historical DB at C:\Users\Umair\Videos\Monitor System\data\historical.sqlite (3.27 MiB)

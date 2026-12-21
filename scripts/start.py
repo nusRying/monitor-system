@@ -3,6 +3,21 @@
 Designed for headless / Linux environments where PowerShell is not
 available. Uses the existing ``amazon-research`` Conda environment
 without creating a new one.
+
+The worker is launched via ``python -m monitor.worker`` so it does
+not rely on a console-script entry point that may or may not be
+installed.  Pass ``--with-research-scheduler`` to start the
+Phase 3B research scheduler inside the worker process; the worker
+exposes its own scheduler flag so this is forwarded verbatim.
+
+Usage::
+
+    python scripts/start.py                       # worker + dashboard
+    python scripts/start.py --worker-only         # only the worker
+    python scripts/start.py --server-only         # only the dashboard
+    python scripts/start.py --once                # one-shot poll, then exit
+    python scripts/start.py --with-research-scheduler
+                                                   # Phase 4A durable scheduler
 """
 
 from __future__ import annotations
@@ -27,20 +42,27 @@ def _spawn(args: list[str]) -> subprocess.Popen:
 
 
 def main(argv: list[str] | None = None) -> int:
-    worker_only = "--worker-only" in (argv or [])
-    server_only = "--server-only" in (argv or [])
-    once = "--once" in (argv or [])
+    args = list(argv or [])
+    worker_only = "--worker-only" in args
+    server_only = "--server-only" in args
+    once = "--once" in args
+    with_scheduler = "--with-research-scheduler" in args
 
     procs: list[subprocess.Popen] = []
     if not worker_only:
         print("==> launching dashboard")
         procs.append(_spawn(["monitor-server"]))
     if not server_only:
-        args = ["monitor-worker"]
+        worker_args = ["python", "-m", "monitor.worker"]
         if once:
-            args.append("--once")
-        print("==> launching worker")
-        procs.append(_spawn(args))
+            worker_args.append("--once")
+        if with_scheduler:
+            worker_args.append("--with-research-scheduler")
+        print(
+            "==> launching worker (with_research_scheduler=%s, once=%s)"
+            % (with_scheduler, once)
+        )
+        procs.append(_spawn(worker_args))
 
     stop = False
 
