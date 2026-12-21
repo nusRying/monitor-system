@@ -33,6 +33,7 @@ class PeriodRecord:
     as_of: datetime
     targets: List[str]
     weights: Dict[str, float]
+    ranking: Optional[SignalResult] = None
     period_return: Optional[float] = None
     mv_before: float = 0.0
     mv_after: float = 0.0
@@ -163,6 +164,7 @@ def run_event_loop(
             as_of=as_of,
             targets=res.target_symbols,
             weights=res.target_weights,
+            ranking=ranking,
             period_return=r,
             mv_before=res.held_value_before,
             mv_after=res.held_value_after,

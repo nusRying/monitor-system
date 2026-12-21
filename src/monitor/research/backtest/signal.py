@@ -94,6 +94,31 @@ def _return_over_window(bars: Sequence[Tuple], as_of: datetime, window_days: int
     return end_close / start_close - 1.0
 
 
+def _daily_log_returns(bars: Sequence[Tuple], as_of: datetime, window_days: int) -> Optional[List[float]]:
+    """Per-bar log-return series over ``[as_of - window_days, as_of]``.
+
+    Returns ``None`` when fewer than 2 bars are available in the window.
+    """
+    if not bars or len(bars) < 2:
+        return None
+    target_end = pd.Timestamp(as_of).normalize()
+    target_start = target_end - pd.Timedelta(days=window_days)
+    closes = []
+    for bar in bars:
+        ts = pd.Timestamp(bar[0])
+        if target_start <= ts <= target_end:
+            closes.append(float(bar[4]))
+    if len(closes) < 2:
+        return None
+    import math as _m
+    out = []
+    for i in range(1, len(closes)):
+        if closes[i - 1] <= 0:
+            continue
+        out.append(_m.log(closes[i] / closes[i - 1]))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Built-in signal primitives
 # ---------------------------------------------------------------------------
@@ -148,9 +173,32 @@ def count_filings_as_of(
     rows = local_store.get_fundamentals_as_of(
         asset=asset, as_of=as_of, concept=concept,
     )
-    # ``rows`` is sorted by period_end asc, filed_at desc; deduplicate
-    # by period_end so each period counts once.
     seen_periods = set()
     for _concept_v, period_end, _filed_at, _value, _unit, _frame, _source, _ds in rows:
         seen_periods.add(period_end)
     return len(seen_periods)
+
+
+def volatility_over_window(
+    *,
+    asset_kind: str,
+    asset: str,
+    as_of: datetime,
+    window_days: int = 30,
+) -> Optional[float]:
+    """Sample standard deviation of per-bar log-returns over
+    ``[as_of - window_days, as_of]``.
+
+    Returns ``None`` when the window has fewer than 2 bars.  This
+    is the input the :class:`RiskParity` strategy ranks by.
+    """
+    bars = local_store.get_ohlcv_as_of(
+        asset_kind=asset_kind, asset=asset, as_of=as_of,
+    )
+    rets = _daily_log_returns(bars, as_of, window_days=window_days)
+    if rets is None or len(rets) < 2:
+        return None
+    import math as _m
+    mean = sum(rets) / len(rets)
+    var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+    return _m.sqrt(var)

@@ -243,15 +243,14 @@ def run_and_persist(
         s.add(run)
         s.flush()
         run_id = run.id
-        # Persist signals + positions for every strategy.
+        # Persist signals + positions for every strategy using the
+        # cached ranking captured by the event loop (no need to
+        # re-run the strategy per date).
         for strat_name, result in strategy_results.items():
-            # Recompute signals for persistence; we don't store them
-            # on the result, so re-run the strategy per date.  Cheap
-            # because the strategy just reads from local_store.
-            for i, rec in enumerate(result.period_records):
-                # Look up the strategy object.
-                strat_obj = next(s for s in strategies if s.name == strat_name)
-                ranked = strat_obj.rank(universe, rec.as_of)
+            for rec in result.period_records:
+                ranked = rec.ranking
+                if ranked is None:
+                    continue
                 for rank_idx, sc in enumerate(ranked.scored):
                     s.add(BacktestSignal(
                         run_id=run_id,
@@ -316,3 +315,127 @@ def latest_run_summary(name: str) -> Optional[RunSummary]:
             target_count=run.target_count,
             metrics_by_strategy=json.loads(run.metrics_json),
         )
+
+
+# ---------------------------------------------------------------------------
+# Stage D: side-by-side comparison runner
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ComparisonRun:
+    """Result of a side-by-side multi-strategy comparison."""
+    run_name: str
+    universe_size: int
+    start: datetime
+    end: datetime
+    frequency: str
+    target_count: int
+    transaction_cost_bps: float
+    rows: List[Dict[str, Any]]   # one row per strategy+config
+    ranking: List[str]           # strategy names ordered by CAGR desc
+
+
+def run_comparison(
+    *,
+    name: str,
+    strategies: Sequence[Strategy],
+    universe: "Universe",
+    start: datetime,
+    end: datetime,
+    frequency: str = "weekly",
+    target_count: int = 5,
+    initial_cash: float = 10000.0,
+    transaction_cost_bps: float = 10.0,
+    also_run_no_fee: bool = True,
+    no_fee_strategies: Optional[Sequence[str]] = None,
+    seed: Optional[int] = None,
+) -> ComparisonRun:
+    """Run every strategy (and optionally their 0-bps variant) and
+    emit a side-by-side comparison.
+
+    The output ``rows`` list is one dict per (strategy, config)
+    pair, carrying every metric + the strategy name + a flag
+    indicating whether the run was at 0 bps.  ``ranking`` is the
+    list of strategy names ordered by CAGR descending; ties broken
+    by Sharpe descending.
+
+    Persists each (strategy, config) as a separate ``backtest_runs``
+    row keyed by ``name`` (the no-fee variants use a suffix like
+    ``_NoFee``).  Idempotent: re-running overwrites prior rows.
+    """
+    ensure_backtest_tables()
+    ppy = event_loop.periods_per_year(frequency)
+    rows: List[Dict[str, Any]] = []
+
+    def _exec(strat: Strategy, fee_bps: float, suffix: str) -> Dict[str, Any]:
+        result = event_loop.run_event_loop(
+            strategy=strat,
+            universe=universe,
+            start=start,
+            end=end,
+            frequency=frequency,
+            target_count=target_count,
+            initial_cash=initial_cash,
+            transaction_cost_bps=fee_bps,
+        )
+        m = metrics.compute_metrics(result.returns, periods_per_year=ppy)
+        # Per-strategy run name so multiple strategies don't
+        # overwrite each other's persisted row.
+        run_name = f"{name}__{strat.name}{suffix}"
+        run_and_persist(
+            name=run_name,
+            strategies=[strat],
+            universe=universe,
+            start=start,
+            end=end,
+            frequency=frequency,
+            target_count=target_count,
+            initial_cash=initial_cash,
+            transaction_cost_bps=fee_bps,
+            seed=seed,
+        )
+        return {
+            "strategy": strat.name,
+            "fee_bps": fee_bps,
+            "no_fee": fee_bps == 0.0,
+            "n_periods": result.n_periods(),
+            "final_mv": result.final_mv,
+            **m.as_dict(),
+        }
+
+    # Main runs (with fees).
+    for strat in strategies:
+        rows.append(_exec(strat, transaction_cost_bps, ""))
+
+    # No-fee variants (so the comparison isolates the strategy
+    # effect from cost drag).  Only for strategies whose behaviour
+    # depends on transaction costs - BuyAndHold pays only one round
+    # trip so its no-fee variant is identical to its with-fee run;
+    # we still run it for completeness so the user sees the row.
+    if also_run_no_fee:
+        no_fee_targets = (
+            set(no_fee_strategies)
+            if no_fee_strategies is not None
+            else {s.name for s in strategies}
+        )
+        for strat in strategies:
+            if strat.name not in no_fee_targets:
+                continue
+            rows.append(_exec(strat, 0.0, "_NoFee"))
+
+    # Rank by CAGR desc, Sharpe desc, MaxDD asc.
+    def _sort_key(r):
+        return (-r["cagr"], -r["sharpe"], r["max_drawdown"])
+    ranked = sorted(rows, key=_sort_key)
+    return ComparisonRun(
+        run_name=name,
+        universe_size=len(universe),
+        start=start,
+        end=end,
+        frequency=frequency,
+        target_count=target_count,
+        transaction_cost_bps=transaction_cost_bps,
+        rows=rows,
+        ranking=[r["strategy"] for r in ranked],
+    )

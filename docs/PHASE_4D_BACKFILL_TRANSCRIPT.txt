@@ -1,0 +1,45 @@
+﻿2026-12-21 21:56:33 INFO    monitor.research.providers.sec_edgar :: sec.ticker_table.loaded_from_disk size=10331
+==> Backfilling 27 assets
+2026-12-21 21:56:34 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AAPL provider=yahoo dataset=17 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:36 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=AAPL cik=0000320193 dataset=18 obs=539 err=None
+2026-12-21 21:56:37 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=MSFT provider=yahoo dataset=19 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:39 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=MSFT cik=0000789019 dataset=20 obs=567 err=None
+2026-12-21 21:56:41 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=GOOGL provider=yahoo dataset=21 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:43 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=GOOGL cik=0001652044 dataset=22 obs=389 err=None
+2026-12-21 21:56:44 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AMZN provider=yahoo dataset=23 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:47 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=AMZN cik=0001018724 dataset=24 obs=519 err=None
+2026-12-21 21:56:48 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=META provider=yahoo dataset=25 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:50 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=META cik=0001326801 dataset=26 obs=467 err=None
+2026-12-21 21:56:51 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=NVDA provider=yahoo dataset=27 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:54 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=NVDA cik=0001045810 dataset=28 obs=695 err=None
+2026-12-21 21:56:55 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AMD provider=yahoo dataset=29 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:56:58 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=AMD cik=0000002488 dataset=30 obs=452 err=None
+2026-12-21 21:56:59 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AVGO provider=yahoo dataset=31 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:01 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=AVGO cik=0001730168 dataset=32 obs=127 err=None
+2026-12-21 21:57:01 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=TSM provider=yahoo dataset=33 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:03 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=TSM cik=0001046179 dataset=34 obs=0 err=None
+2026-12-21 21:57:03 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=JPM provider=yahoo dataset=35 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:06 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=JPM cik=0000019617 dataset=36 obs=583 err=None
+2026-12-21 21:57:07 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=XOM provider=yahoo dataset=37 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:09 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=XOM cik=0002115436 dataset=38 obs=24 err=None
+2026-12-21 21:57:09 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=JNJ provider=yahoo dataset=39 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:11 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=JNJ cik=0000200406 dataset=40 obs=353 err=None
+2026-12-21 21:57:12 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=UNH provider=yahoo dataset=41 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:14 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=UNH cik=0000731766 dataset=42 obs=549 err=None
+2026-12-21 21:57:15 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=LLY provider=yahoo dataset=43 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:17 INFO    monitor.research.historical.fetcher :: historical.fetcher.fundamentals.ok symbol=LLY cik=0000059478 dataset=44 obs=589 err=None
+2026-12-21 21:57:18 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=SPY provider=yahoo dataset=45 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:18 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=QQQ provider=yahoo dataset=46 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:19 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=VOO provider=yahoo dataset=47 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:19 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=VTI provider=yahoo dataset=48 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:20 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=DIA provider=yahoo dataset=49 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:21 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=IWM provider=yahoo dataset=50 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:21 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=XLK provider=yahoo dataset=51 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:22 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=AGG provider=yahoo dataset=52 bars=1255 start=2021-12-20 14:30:00 end=2026-12-18 14:30:00
+2026-12-21 21:57:22 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:bitcoin provider=coingecko dataset=53 bars=180 start=2026-11-21 12:00:00 end=2026-12-21 08:00:00
+2026-12-21 21:57:23 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:ethereum provider=coingecko dataset=54 bars=180 start=2026-11-21 12:00:00 end=2026-12-21 08:00:00
+2026-12-21 21:57:23 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:solana provider=coingecko dataset=55 bars=180 start=2026-11-21 12:00:00 end=2026-12-21 08:00:00
+2026-12-21 21:57:24 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:binancecoin provider=coingecko dataset=56 bars=180 start=2026-11-21 12:00:00 end=2026-12-21 08:00:00
+2026-12-21 21:57:24 INFO    monitor.research.historical.fetcher :: historical.fetcher.ohlcv.ok symbol=COIN:cardano provider=coingecko dataset=57 bars=180 start=2026-11-21 12:00:00 end=2026-12-21 08:00:00
+==> Wrote coverage report to C:\Users\Umair\Videos\Monitor System\docs\PHASE_4D_BACKFILL_REPORT.json
+==> Historical DB at C:\Users\Umair\Videos\Monitor System\data\historical.sqlite (11.29 MiB)

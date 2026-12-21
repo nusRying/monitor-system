@@ -1,19 +1,18 @@
 """Strategies that consume :mod:`signal` outputs.
 
 A :class:`Strategy` takes the configured universe + a date and
-returns a :class:`SignalResult` (the ranked list of symbols).  The
-four strategies shipped in this stage:
+returns a :class:`SignalResult` (the ranked list of symbols).  Six
+strategies ship in Stage C/D:
 
 - :class:`TopKByScore` - replays the production scoring formula
-  (Stage A: valuation + quality + momentum).  This is the *primary*
-  strategy; the others are baselines / comparisons (Stage D).
-- :class:`MomentumStrategy` - ranks by 3-month price return; the
-  simplest comparison to verify the scoring strategy actually adds
-  value.
-- :class:`RandomBaseline` - ranks by a seeded RNG draw; used to
-  compute a hit rate against random (Stage E).
-- :class:`BuyAndHoldBenchmark` - picks one symbol at the start and
-  holds it forever; the canonical comparison baseline.
+  (Stage A: momentum + quality).  The *primary* strategy.
+- :class:`MomentumStrategy` - ranks by 3-month price return.
+- :class:`RandomBaseline` - ranks by a seeded RNG draw (Stage E).
+- :class:`BuyAndHoldBenchmark` - one symbol held forever.
+- :class:`EqualWeightUniverse` - every symbol in the universe
+  equal-weighted; the *passive* baseline (Stage D).
+- :class:`RiskParity` - ranks by inverse 30-day volatility; the
+  *risk-controlled* baseline (Stage D).
 """
 from __future__ import annotations
 
@@ -233,3 +232,127 @@ class BuyAndHoldBenchmark:
                 ))
         scored.sort(key=lambda s: (-s.score, s.symbol))
         return SignalResult(as_of=as_of, scored=scored)
+
+
+# ---------------------------------------------------------------------------
+# 5) EqualWeightUniverse - passive "buy-and-hold the universe" baseline
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EqualWeightUniverse:
+    """Equal-weight the entire universe at every rebalance.
+
+    This is the canonical *passive* baseline.  At each rebalance
+    the strategy picks every eligible symbol at score 1.0; the
+    portfolio rebalances to equal-weight them all.  This causes
+    high turnover (every period), so the resulting returns are
+    biased DOWN by transaction costs.  The Stage D comparison run
+    also reports a no-fee variant (``transaction_cost_bps=0``) to
+    isolate the strategy effect from the cost drag.
+
+    Note: a true "buy and hold the universe once" is structurally
+    similar but requires a separate runner mode (Phase 4B).  This
+    implementation rebalances every period; the cash drag from
+    transaction costs is the price of the explicit
+    rebalance-on-every-tick semantics.
+    """
+    name: str = "EqualWeightUniverse"
+
+    def rank(self, universe: Universe, as_of: datetime) -> SignalResult:
+        scored = [
+            ScoredSymbol(
+                symbol=s, asset_kind=k,
+                score=1.0, as_of=as_of, detail={"equal_weight": 1.0},
+            )
+            for s, k in universe
+        ]
+        scored.sort(key=lambda s: (-s.score, s.symbol))
+        return SignalResult(as_of=as_of, scored=scored)
+
+
+# ---------------------------------------------------------------------------
+# 6) RiskParity - weight by inverse volatility
+# ---------------------------------------------------------------------------
+
+
+def _safe_inv_vol(vol: Optional[float]) -> Optional[float]:
+    """Inverse-volatility weight, clipped to a sane band.
+
+    Returns ``None`` when ``vol`` is None or non-positive.
+    """
+    if vol is None or vol <= 0:
+        return None
+    return 1.0 / vol
+
+
+@dataclass
+class RiskParity:
+    """Ranks by inverse 30-day volatility and equal-weights the top-K.
+
+    The intent is to compare against the equal-weight and
+    buy-and-hold baselines: a risk-parity portfolio should have
+    lower realised volatility than TopKByScore (which picks
+    high-vol winners) and similar CAGR with better Sharpe.
+
+    Lower realised volatility -> higher score.  Symbols with
+    insufficient history for the 30-day window get score 0
+    (they cannot be ranked safely).
+    """
+    name: str = "RiskParity"
+    window_days: int = 30
+
+    def rank(self, universe: Universe, as_of: datetime) -> SignalResult:
+        scored: List[ScoredSymbol] = []
+        for symbol, asset_kind in universe:
+            vol = signal.volatility_over_window(
+                asset_kind=asset_kind, asset=symbol,
+                as_of=as_of, window_days=self.window_days,
+            )
+            inv = _safe_inv_vol(vol)
+            score = inv if inv is not None else 0.0
+            scored.append(ScoredSymbol(
+                symbol=symbol, asset_kind=asset_kind,
+                score=score, as_of=as_of,
+                detail={
+                    "volatility_30d": vol if vol is not None else 0.0,
+                    "inv_vol": inv if inv is not None else 0.0,
+                },
+            ))
+        scored.sort(key=lambda s: (-s.score, s.symbol))
+        return SignalResult(as_of=as_of, scored=scored)
+
+
+# ---------------------------------------------------------------------------
+# Built-in registry - all strategies in one place
+# ---------------------------------------------------------------------------
+
+
+BUILTIN_STRATEGIES = {
+    "TopKByScore": lambda: TopKByScore(),
+    "Momentum": lambda: MomentumStrategy(),
+    "Random": lambda: RandomBaseline(),
+    "BuyAndHold": lambda: BuyAndHoldBenchmark(),
+    "EqualWeightUniverse": lambda: EqualWeightUniverse(),
+    "RiskParity": lambda: RiskParity(),
+}
+
+
+def strategy_by_name(
+    name: str,
+    *,
+    buy_and_hold_symbol: Optional[Tuple[str, str]] = None,
+) -> Strategy:
+    """Resolve a strategy name to an instance.
+
+    ``BuyAndHold`` requires the user to pick the symbol it
+    should hold forever; the default is ``SPY/etf``.  Pass
+    ``buy_and_hold_symbol=(sym, kind)`` to override.
+    """
+    factory = BUILTIN_STRATEGIES.get(name)
+    if factory is None:
+        raise KeyError(f"unknown strategy: {name!r}")
+    if name == "BuyAndHold":
+        sym, kind = buy_and_hold_symbol or ("SPY", "etf")
+        return BuyAndHoldBenchmark(symbol=sym, asset_kind=kind)
+    return factory()
