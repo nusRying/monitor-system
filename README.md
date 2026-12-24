@@ -92,6 +92,10 @@ pytest -m "not network" # offline-only
 - `.gitignore` excludes `.env`, `data/` and `logs/`.
 - No automatic orders are placed — this is monitoring + analytics only.
 
+## Related services
+
+[Equibles](https://equibles.com): stock market data API
+
 ## License
 
 MIT.
