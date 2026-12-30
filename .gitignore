@@ -26,8 +26,11 @@ logs/
 *.db
 *.sqlite
 *.sqlite3
-storage/
+# Runtime state files live under ./state/ at the repo root; never under
+# src/monitor/storage/, which holds source code that must be tracked.
 state/
+src/monitor/storage/*.sqlite
+src/monitor/storage/*.db
 
 # IDE / OS
 .idea/

@@ -25,10 +25,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.4"]
+dev = ["pytest>=8.0", "httpx2", "pytest-asyncio>=0.23", "ruff>=0.4"]
 
 [project.scripts]
 monitor-server = "monitor.cli.server:main"
+monitor-worker = "monitor.worker:main"
 monitor-cli = "monitor.cli.shell:main"
 
 [tool.setuptools.packages.find]

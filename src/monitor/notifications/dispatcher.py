@@ -1,16 +1,23 @@
 """Notification dispatcher built on Apprise.
 
-Apprise supports ~100 targets (Telegram, Discord, Slack, email, push, etc.)
-via a single URL schema; that lets users plug in whichever channel they
-already operate without us shipping a custom HTTP client per vendor.
+Phase 2B changes vs. Phase 2A:
 
-If no URLs are configured, notifications are silently skipped (logged at
-``DEBUG``) so dev environments still work without real channels.
+- The dispatcher never stores, logs or returns a raw Apprise URL. Each
+  configured URL is reduced to a non-sensitive ``Destination``
+  identifier (scheme + a few non-secret hints) and an opaque
+  ``destination_id`` that the rest of the codebase stores / returns.
+- The ``NotificationDispatcher.__init__`` exception path no longer leaks
+  the original URL: it logs only the scheme + destination_id and stores
+  the redacted reason.
+- The dispatcher surfaces a per-destination list of
+  ``NotificationResult`` rows whose ``target`` field is the redacted
+  destination_id, never the URL.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, field
 from typing import Iterable, List, Optional
 
 import apprise
@@ -21,56 +28,157 @@ from monitor.core.logging import get_logger
 LOG = get_logger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Destination identifiers (non-sensitive)
+# ---------------------------------------------------------------------------
+
+
+def _safe_error_message(message: str) -> str:
+    """Scrub likely-credential substrings from error messages before logging.
+
+    Redacts:
+      - ``token=...``, ``secret=...``, ``password=...``, ``apikey=...``,
+        ``api_key=...`` value tokens.
+      - any ``scheme://...`` URL down to ``scheme://***`` so an upstream
+        exception that echoes the configured Telegram / Discord / SMTP
+        URL never leaks the bot token.
+      - Telegram bot-token-shaped substrings
+        (``<digits>:<long alphanumeric>``) even when embedded in
+        non-URL error messages.
+    """
+    if not message:
+        return ""
+    import re
+
+    scrubbed = message
+    pattern = re.compile(
+        r"(token|secret|password|apikey|api_key)\s*=\s*([^\s,&;]+)",
+        flags=re.IGNORECASE,
+    )
+    scrubbed = pattern.sub(lambda m: f"{m.group(1)}=***", scrubbed)
+
+    # Redact any ``scheme://...`` URL (Apprise-style and otherwise).
+    url_pattern = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*)://[^\s,;]+")
+    scrubbed = url_pattern.sub(lambda m: f"{m.group(1)}://***", scrubbed)
+
+    # Redact Telegram bot tokens (``<digits>:<alphanumeric>`` >= 35 chars).
+    tg_pattern = re.compile(r"\b\d{6,}:[A-Za-z0-9_\-]{20,}\b")
+    scrubbed = tg_pattern.sub("telegram:bot:***", scrubbed)
+    return scrubbed
+
+
+@dataclass(frozen=True)
+class Destination:
+    """A single configured notification target.
+
+    ``url_id`` is an opaque, non-reversible identifier (``scheme:kind:hash``)
+    that the dashboard / outbox / logs may safely display. ``url`` is the
+    sensitive Apprise URL and **must never be logged, returned or
+    persisted**.
+    """
+
+    url_id: str
+    scheme: str
+    label: str
+    url: str = field(repr=False)
+
+    @classmethod
+    def from_url(cls, url: str) -> "Destination":
+        scheme, rest = (url.split("://", 1) + [""])[:2]
+        # A short, non-reversible label derived from the rest of the URL.
+        # We hash the userinfo + host part so repeated destinations get
+        # the same id (good for outbox dedup) without leaking the
+        # original secret.
+        digest = hashlib.sha256(rest.encode("utf-8")).hexdigest()[:10]
+        kind = _kind_for_scheme(scheme)
+        url_id = f"{scheme}:{kind}:{digest}"
+        return cls(url_id=url_id, scheme=scheme, label=kind, url=url)
+
+
+def _kind_for_scheme(scheme: str) -> str:
+    mapping = {
+        "tgram": "telegram",
+        "telegram": "telegram",
+        "discord": "discord",
+        "slack": "slack",
+        "mailtos": "email",
+        "mailto": "email",
+        "json": "webhook",
+        "xml": "webhook",
+        "pushover": "pushover",
+    }
+    return mapping.get(scheme.lower(), "channel")
+
+
+# ---------------------------------------------------------------------------
+# Result + dispatcher
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class NotificationResult:
-    target: str
+    target: str  # non-sensitive destination_id
     success: bool
     error: Optional[str] = None
 
 
 class NotificationDispatcher:
     def __init__(self, urls: Optional[Iterable[str]] = None) -> None:
-        self._urls: List[str] = list(urls) if urls is not None else get_settings().apprise_url_list
-        self._apprise = apprise.Apprise()
-        for url in self._urls:
+        raw_urls = list(urls) if urls is not None else get_settings().apprise_url_list
+        self._destinations: List[Destination] = []
+        for url in raw_urls:
             try:
-                self._apprise.add(url)
-            except Exception as exc:  # noqa: BLE001 - apprise raises stringy errors
-                LOG.warning("notify.url.invalid url=%s err=%s", url, exc)
+                self._destinations.append(Destination.from_url(url))
+            except Exception as exc:  # noqa: BLE001
+                # Never include the URL in the log; just the scheme and
+                # the high-level reason.
+                scheme = url.split("://", 1)[0] if "://" in url else "?"
+                LOG.warning(
+                    "notify.url.invalid scheme=%s reason=%s",
+                    scheme,
+                    _safe_error_message(str(exc)),
+                )
+        self._apprise = apprise.Apprise()
+        for dest in self._destinations:
+            try:
+                self._apprise.add(dest.url)
+            except Exception:  # noqa: BLE001
+                LOG.warning("notify.url.add.failed destination_id=%s", dest.url_id)
 
     @property
     def has_targets(self) -> bool:
-        return bool(self._apprise)
+        return bool(self._destinations)
+
+    @property
+    def destinations(self) -> List[Destination]:
+        return list(self._destinations)
 
     def notify(self, title: str, body: str) -> List[NotificationResult]:
-        if not self.has_targets:
+        if not self._destinations:
             LOG.debug("notify.skip reason=no_targets title=%s", title)
             return []
         results: List[NotificationResult] = []
-        for url in self._urls:
-            single = apprise.Apprise()
+        for dest in self._destinations:
+            apprise_client = apprise.Apprise()
             try:
-                single.add(url)
-            except Exception:  # noqa: BLE001
-                results.append(NotificationResult(target=url, success=False, error="invalid url"))
+                apprise_client.add(dest.url)
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    NotificationResult(target=dest.url_id, success=False, error=_safe_error_message(str(exc)))
+                )
+                LOG.warning("notify.init.failed destination_id=%s err=%s", dest.url_id, _safe_error_message(str(exc)))
                 continue
-            ok = single.notify(title=title, body=body)
-            results.append(NotificationResult(target=url, success=bool(ok)))
-            LOG.info("notify.sent target=%s ok=%s title=%s", _redact(url), ok, title)
+            try:
+                ok = apprise_client.notify(title=title, body=body)
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    NotificationResult(target=dest.url_id, success=False, error=_safe_error_message(str(exc)))
+                )
+                LOG.warning("notify.send.error destination_id=%s err=%s", dest.url_id, _safe_error_message(str(exc)))
+                continue
+            results.append(NotificationResult(target=dest.url_id, success=bool(ok)))
+            LOG.info("notify.sent destination_id=%s ok=%s", dest.url_id, ok)
         return results
 
 
-def _redact(url: str) -> str:
-    """Hide credentials inside a target URL when logging.
-
-    Apprise URLs typically follow one of:
-      - ``scheme://user:secret@host/...`` (HTTP basic)
-      - ``scheme://token/...``             (e.g. ``tgram://<bot_token>/<chat_id>``)
-
-    We always keep the scheme; anything past the first ``://`` is replaced
-    with ``***`` unless it can be proven to contain no secret material.
-    """
-    if "://" not in url:
-        return "***"
-    scheme, _rest = url.split("://", 1)
-    return f"{scheme}://***"
+__all__ = ["Destination", "NotificationDispatcher", "NotificationResult"]

@@ -7,7 +7,7 @@ Latest local run captured on 2026-12-19 against
 $ pytest -v --tb=no
 ============================= test session starts =============================
 platform win32 -- Python 3.12.14, pytest-9.1.1, pluggy-1.6.0
-rootdir: C:\Users\Umair\Videos\Monitor System
+rootdir: monitor-system
 configfile: pytest.ini
 collected 24 items
 

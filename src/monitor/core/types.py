@@ -14,10 +14,23 @@ class AssetKind(str, Enum):
     def from_symbol(cls, symbol: str) -> "AssetKind":
         """Best-effort inference from ticker shape.
 
-        Crypto symbols in this app use a ``COIN:ID`` convention where the
-        ``ID`` part is the CoinGecko id (e.g. ``COIN:bitcoin``).
+        Detection order:
+          1. The literal ``COIN:<id>`` prefix (canonical app form).
+          2. Any ticker present in :mod:`monitor.providers.crypto_map`'s
+             :data:`DEFAULT_TICKER_MAP` (e.g. ``BTC`` -> ``bitcoin``).
+          3. Otherwise treat as a stock/ETF.
         """
-        s = symbol.upper()
-        if s.startswith("COIN:") or ":" in s:
+        if not symbol:
+            return cls.STOCK
+        s = symbol.strip()
+        if s.upper().startswith("COIN:"):
             return cls.CRYPTO
+        # Lazy import to avoid a circular import.
+        try:
+            from monitor.providers.crypto_map import resolve_coingecko_id
+
+            if resolve_coingecko_id(s):
+                return cls.CRYPTO
+        except Exception:  # noqa: BLE001
+            pass
         return cls.STOCK

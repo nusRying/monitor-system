@@ -2,7 +2,7 @@
 
 from monitor.analysis.portfolio import (
     PositionValuation,
-    portfolio_totals,
+    valuation_totals,
     value_positions,
 )
 from monitor.analysis.technicals import (
@@ -16,7 +16,7 @@ from monitor.analysis.technicals import (
 
 __all__ = [
     "PositionValuation",
-    "portfolio_totals",
+    "valuation_totals",
     "value_positions",
     "exponential_moving_average",
     "percent_change",

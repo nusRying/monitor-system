@@ -1,13 +1,18 @@
 # Supervisor Report — Phase 1
 
-> Status snapshot handed to the Supervisor Agent.
-> Branch: **`dev/phase-1-foundation`**
-> Date prepared: 2026-12-19
+> ⚠ **Superseded by [`SUPERVISOR_REPORT_PHASE_2A.md`](./SUPERVISOR_REPORT_PHASE_2A.md).**
+> The Phase 1 commit (`42bc5af`) shipped without the
+> `src/monitor/storage/` source files because of an unrestricted
+> `storage/` rule in `.gitignore`. Phase 2A
+> (branch `dev/phase-2a-reliability`) repairs the repository, adds
+> the standalone monitor-worker, durable notification outbox,
+> currency-aware portfolio, and the full test suite. Please review the
+> Phase 2A report for the up-to-date state.
 
 ## 1. Environment and repository audit
 
 ### Working directory
-- `C:\Users\Umair\Videos\Monitor System` was **empty** before this work began.
+- The working directory was **empty** before this work began.
 - The user confirmed (via question prompt) that a **new public GitHub repo**
   `nusRying/monitor-system` should be created; no existing remote
   repository had to be overwritten.
@@ -16,8 +21,6 @@
 | Environment | Python | Notable packages available |
 |-------------|--------|---------------------------|
 | `amazon-research` (selected) | 3.12.14 | `fastapi`, `uvicorn`, `pandas`, `numpy`, `pydantic-settings`, `python-dotenv`, `requests`, `sqlalchemy`, `scikit-learn`, `apprise`, `python-json-logger`, `pytest` |
-| `exstracs-torch` | 3.10.20 | `pandas`, `requests`, `python-dotenv` |
-| `golfproject_y26` | 3.11.16 | `pandas`, `requests`, `streamlit` |
 
 **Selected: `amazon-research`.** Justification:
 - Already has every library the foundation needs (`fastapi`, `uvicorn`,
