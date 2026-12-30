@@ -7,12 +7,12 @@
 Sentinel watches your stocks, ETFs and crypto, tells you when something needs you,
 and shows how your portfolio is really doing.
 
-[Watch the film](media/sentinel-intro.mp4) ·
+[Watch the film](https://cdn.jsdelivr.net/gh/nusRying/monitor-system@dff9b92/media/sentinel-intro.mp4) ·
 [What it does](#what-it-does) ·
 [For advisers](#for-financial-advisers) ·
 [Run the open engine](#run-the-open-engine)
 
-<a href="media/sentinel-intro.mp4"><img src="media/sentinel-intro.gif" alt="Scenes from the Sentinel intro film: checking a phone all day, then one alert when it matters" width="800"></a>
+<a href="https://cdn.jsdelivr.net/gh/nusRying/monitor-system@dff9b92/media/sentinel-intro.mp4"><img src="media/sentinel-intro.gif" alt="Scenes from the Sentinel intro film: checking a phone all day, then one alert when it matters" width="800"></a>
 
 <sub>▶ Click for the full film with sound (46 seconds)</sub>
 
